@@ -75,11 +75,12 @@ GRID_CHARGE_SOC_THRESHOLD = int(os.getenv("GRID_CHARGE_SOC_THRESHOLD", "75")) # 
 BATTERY_COLD_THRESHOLD = float(os.getenv("BATTERY_COLD_THRESHOLD", "3.0"))    # °C. Below this, block automatic grid charge to protect LiFePO4 chemistry
 BATTERY_CAPACITY_AH = max(10.0, float(os.getenv("BATTERY_CAPACITY_AH", "100.0")))  # Nominal Ah for Smart Start calculation
 
-# Weekly Battery Balancing (100% full charge + hold on schedule)
-BALANCING_ENABLED = _env_bool("BALANCING_ENABLED", False)
-BALANCING_DAY_OF_WEEK = _env_int("BALANCING_DAY_OF_WEEK", 0, 0, 6)  # 0=Нд, 1=Пн, 2=Вт, 3=Ср, 4=Чт, 5=Пт, 6=Сб
-BALANCING_HOUR = _env_int("BALANCING_HOUR", 2, 0, 23)               # Local hour to start balancing (0..23)
-BALANCING_HOLD_MIN = _env_int("BALANCING_HOLD_MIN", 30, 0, 180)     # Minutes to hold at 100% SOC before SoftOFF
+# Periodic Battery Balancing (100% full charge + hold on schedule, default: every 14 days / 2 weeks)
+BALANCING_ENABLED = _env_bool("BALANCING_ENABLED", True)
+BALANCING_INTERVAL_DAYS = _env_int("BALANCING_INTERVAL_DAYS", 14, 1, 60)  # Days between scheduled balancings (14 = every 2 weeks)
+BALANCING_DAY_OF_WEEK = _env_int("BALANCING_DAY_OF_WEEK", 0, 0, 6)      # 0=Нд, 1=Пн, 2=Вт, 3=Ср, 4=Чт, 5=Пт, 6=Сб
+BALANCING_HOUR = _env_int("BALANCING_HOUR", 2, 0, 23)                   # Local hour to start balancing (0..23)
+BALANCING_HOLD_MIN = _env_int("BALANCING_HOLD_MIN", 30, 0, 180)         # Minutes to hold at 100% SOC before SoftOFF
 
 # Night Tariff Charge with Smart Start (Dual-Zone Meter)
 NIGHT_CHARGE_ENABLED = _env_bool("NIGHT_CHARGE_ENABLED", False)
@@ -92,7 +93,8 @@ NIGHT_CHARGE_MARGIN_MIN = _env_int("NIGHT_CHARGE_MARGIN_MIN", 30, 0, 120) # Safe
 # Path Setup
 LOG_DIR = os.getenv("LOG_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs"))
 LOG_FILE = os.path.join(LOG_DIR, "tuya_power_log.json")
-REG139_STATE_FILE = os.path.join(LOG_DIR, "balancing_reg139_state.json")
+BALANCING_STATE_FILE = os.path.join(LOG_DIR, "balancing_state.json")
+LEGACY_REG139_STATE_FILE = os.path.join(LOG_DIR, "balancing_reg139_state.json")
 
 # Telegram Configuration (Loaded from environment variables)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -133,12 +135,15 @@ debounce = {
     "cold_battery_alert_sent": False  # Track cold battery alert
 }
 
-# Weekly Balancing & Night Charge State
+# Periodic Balancing & Night Charge State
 auto_features = {
     "force_full_charge": False,
-    "force_full_source": "",       # "manual" or "weekly"
+    "force_full_source": "",       # "manual" or "scheduled"
     "force_full_start_ts": 0.0,
     "bal_hold_start_ts": 0.0,
+    "bal_pending": False,          # Deferred balancing waiting for grid power to return
+    "bal_pending_source": "",      # "manual" or "scheduled"
+    "last_bal_done_ts": 0.0,       # Epoch timestamp of last completed 100% + balancing
     "last_bal_yday": -1,
     "bal_status_text": "Вимкнено",
     "saved_charge_stop_soc": None, # Previous Reg 139 value (e.g. 96) to restore after 100% balancing
@@ -224,38 +229,65 @@ def control_inverter(client, turn_on):
     if not wait_for_state_change(client, turn_on, timeout=10):
         raise TimeoutError("Inverter state did not transition within 10 seconds")
 
-def _load_saved_reg139():
-    """Load persisted Reg 139 (Battery Charge Stop SOC) override on startup, if any."""
-    if not os.path.isfile(REG139_STATE_FILE):
-        return None
+def _load_balancing_state():
+    """Load persisted balancing state (saved Reg 139, deferred bal_pending, last_bal_done_ts) on startup."""
+    state_path = BALANCING_STATE_FILE
+    if not os.path.isfile(state_path) and os.path.isfile(LEGACY_REG139_STATE_FILE):
+        state_path = LEGACY_REG139_STATE_FILE
+    if not os.path.isfile(state_path):
+        return
     try:
-        with open(REG139_STATE_FILE, "r", encoding="utf-8") as f:
+        with open(state_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        val = int(data.get("saved_charge_stop_soc"))
-        if 10 <= val < 100:
-            logger.info(f"📂 Loaded persisted Reg 139 restore value from disk: {val}%")
-            return val
+        saved_r139 = data.get("saved_charge_stop_soc")
+        if saved_r139 is not None:
+            saved_r139 = int(saved_r139)
+            if not (10 <= saved_r139 < 100):
+                saved_r139 = None
+        bal_pending = bool(data.get("bal_pending", False))
+        bal_pending_source = str(data.get("bal_pending_source", "scheduled") or "scheduled")
+        last_done_ts = float(data.get("last_bal_done_ts", 0.0) or 0.0)
+        with state_lock:
+            auto_features["saved_charge_stop_soc"] = saved_r139
+            auto_features["bal_pending"] = bal_pending
+            auto_features["bal_pending_source"] = bal_pending_source if bal_pending else ""
+            auto_features["last_bal_done_ts"] = last_done_ts
+        logger.info(
+            f"📂 Loaded persisted balancing state: saved_reg139={saved_r139}, "
+            f"pending={bal_pending} ({bal_pending_source}), last_done_ts={int(last_done_ts)}"
+        )
     except Exception as e:
-        logger.warning(f"Failed to read {REG139_STATE_FILE}: {e}")
-    return None
+        logger.warning(f"Failed to read {state_path}: {e}")
 
-def _save_reg139_state(val):
-    """Persist previous Reg 139 value so it survives daemon restarts."""
+def _save_balancing_state():
+    """Persist balancing state atomically so it survives daemon restarts."""
     try:
-        tmp_path = REG139_STATE_FILE + ".tmp"
+        with state_lock:
+            payload = {
+                "saved_charge_stop_soc": auto_features["saved_charge_stop_soc"],
+                "bal_pending": bool(auto_features["bal_pending"]),
+                "bal_pending_source": auto_features["bal_pending_source"],
+                "last_bal_done_ts": float(auto_features["last_bal_done_ts"]),
+            }
+        os.makedirs(LOG_DIR, exist_ok=True)
+        tmp_path = BALANCING_STATE_FILE + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump({"saved_charge_stop_soc": int(val)}, f)
-        os.replace(tmp_path, REG139_STATE_FILE)
+            json.dump(payload, f)
+        os.replace(tmp_path, BALANCING_STATE_FILE)
+        if os.path.isfile(LEGACY_REG139_STATE_FILE):
+            try:
+                os.remove(LEGACY_REG139_STATE_FILE)
+            except Exception:
+                pass
     except Exception as e:
-        logger.error(f"Failed to save {REG139_STATE_FILE}: {e}")
+        logger.error(f"Failed to save {BALANCING_STATE_FILE}: {e}")
 
-def _clear_reg139_state():
-    """Remove persisted Reg 139 state file once restored."""
-    try:
-        if os.path.isfile(REG139_STATE_FILE):
-            os.remove(REG139_STATE_FILE)
-    except Exception as e:
-        logger.warning(f"Failed to remove {REG139_STATE_FILE}: {e}")
+def _is_balancing_due(now_ts, last_done_ts, interval_days):
+    """Return True if at least interval_days have elapsed since last completed balancing (with grace window)."""
+    if last_done_ts <= 0:
+        return True
+    grace_sec = 43200.0 if interval_days >= 2 else 3600.0
+    return (now_ts - last_done_ts) >= (interval_days * 86400.0 - grace_sec)
 
 def set_charge_stop_soc(client, target_soc, timeout=8):
     """Publish new Reg 139 (Battery Charge Stop SOC) over MQTT and wait for confirmation.
@@ -290,7 +322,7 @@ def ensure_charge_stop_soc_100(client):
     if saved_val is None:
         with state_lock:
             auto_features["saved_charge_stop_soc"] = cur_val
-        _save_reg139_state(cur_val)
+        _save_balancing_state()
         saved_val = cur_val
 
     logger.warning(f"⬆️ Raising Reg 139 (Battery Charge Stop SOC): {cur_val}% → 100% for balancing...")
@@ -301,7 +333,7 @@ def ensure_charge_stop_soc_100(client):
         logger.warning(f"⚠️ Reg 139 command (→ 100%) not confirmed within 8s; will retry on next cycle.")
 
 def restore_charge_stop_soc(client, reason=""):
-    """Restore saved Reg 139 (Battery Charge Stop SOC) after balancing finishes, cancels, or restarts."""
+    """Restore saved Reg 139 (Battery Charge Stop SOC) after balancing finishes, cancels, or pauses."""
     with state_lock:
         saved_val = auto_features["saved_charge_stop_soc"]
         cur_val = latest_data["charge_stop_soc"]
@@ -311,7 +343,7 @@ def restore_charge_stop_soc(client, reason=""):
     if cur_val == saved_val:
         with state_lock:
             auto_features["saved_charge_stop_soc"] = None
-        _clear_reg139_state()
+        _save_balancing_state()
         logger.info(f"✅ Reg 139 (Battery Charge Stop SOC) already at saved value {saved_val}%; override cleared.")
         return saved_val
 
@@ -322,7 +354,7 @@ def restore_charge_stop_soc(client, reason=""):
     if set_charge_stop_soc(client, saved_val, timeout=8):
         with state_lock:
             auto_features["saved_charge_stop_soc"] = None
-        _clear_reg139_state()
+        _save_balancing_state()
         logger.info(f"✅ Reg 139 (Battery Charge Stop SOC) restored to {saved_val}%.")
         log_event("reg139_restored", latest_data["grid_voltage"], debounce["stable_status"], action_taken=f"reg139_restored_{saved_val}")
         return saved_val
@@ -339,12 +371,16 @@ def publish_automation_state(client):
             payload = {
                 "force_full_charge": auto_features["force_full_charge"],
                 "force_full_source": auto_features["force_full_source"],
+                "bal_pending": auto_features["bal_pending"],
+                "bal_pending_source": auto_features["bal_pending_source"],
                 "bal_enabled": BALANCING_ENABLED,
+                "bal_interval_days": BALANCING_INTERVAL_DAYS,
                 "bal_day_of_week": BALANCING_DAY_OF_WEEK,
                 "bal_day_name": DAY_NAMES_UK[BALANCING_DAY_OF_WEEK],
                 "bal_hour": BALANCING_HOUR,
                 "bal_hold_min": BALANCING_HOLD_MIN,
                 "bal_status_text": auto_features["bal_status_text"],
+                "last_bal_done_ts": int(auto_features["last_bal_done_ts"]),
                 "saved_charge_stop_soc": auto_features["saved_charge_stop_soc"],
                 "charge_stop_soc": latest_data["charge_stop_soc"],
                 "nc_enabled": NIGHT_CHARGE_ENABLED,
@@ -362,23 +398,74 @@ def publish_automation_state(client):
     except Exception as e:
         logger.error(f"Failed to publish automation state: {e}")
 
-def start_force_full_charge(source="manual", client=None):
-    """Activate force charge to 100% + balancing hold (manual button or weekly schedule)."""
+def defer_balancing_until_grid(source="scheduled", reason="no_grid", client=None):
+    """Defer 100% + balancing hold until grid power returns."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with state_lock:
+        already_pending = auto_features["bal_pending"]
+        auto_features["force_full_charge"] = False
+        auto_features["force_full_source"] = ""
+        auto_features["bal_hold_start_ts"] = 0.0
+        auto_features["bal_pending"] = True
+        auto_features["bal_pending_source"] = source
+        auto_features["bal_status_text"] = f"⏳ Відкладено до появи світла (100% + {BALANCING_HOLD_MIN} хв)"
+    _save_balancing_state()
+
+    if already_pending and reason == "no_grid":
+        publish_automation_state(client)
+        return
+
+    src_label = "Планове балансування (раз на " + str(BALANCING_INTERVAL_DAYS) + " дн)" if source != "manual" else "Примусовий заряд до 100%"
+    if reason == "outage_during":
+        title = "БАЛАНСУВАННЯ ПРИЗУПИНЕНО (ЗНИКЛО СВІТЛО)"
+        desc = f"{src_label} перервано через відсутність мережі та перенесено."
+        ev_type = "bal_paused_outage"
+    else:
+        title = "БАЛАНСУВАННЯ ВІДКЛАДЕНО (НЕМАЄ СВІТЛА)"
+        desc = f"{src_label} поставлено в чергу — зараз відсутня міська мережа."
+        ev_type = "bal_deferred_no_grid"
+
+    logger.warning(f"⏳ {title} (source={source}, hold={BALANCING_HOLD_MIN} min)")
+    log_event(ev_type, latest_data["grid_voltage"], debounce["stable_status"], action_taken=ev_type)
+    send_telegram(
+        f"⏳ <b>{title}</b>\n\n"
+        f"{desc}\n"
+        f"🎯 Заряд до <b>100% SOC + {BALANCING_HOLD_MIN} хв</b> автоматично запуститься, щойно з'явиться світло.\n"
+        f"🕒 Час: {now_str}"
+    )
+    publish_automation_state(client)
+    wake_event.set()
+
+def start_force_full_charge(source="manual", client=None, resumed=False):
+    """Activate force charge to 100% + balancing hold (manual button, periodic schedule, or resumed after outage)."""
     now_ts = time.time()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with state_lock:
+        v_now = latest_data["grid_voltage"]
+        v_ts = latest_data["grid_voltage_ts"]
+        soc_now = latest_data["battery_soc"]
+        cur_reg139 = latest_data["charge_stop_soc"]
+        saved_reg139 = auto_features["saved_charge_stop_soc"]
+
+    # If grid is currently absent when triggered, defer automatically until grid returns
+    grid_absent = (v_now is not None and (now_ts - v_ts) <= 180 and v_now < GRID_VOLTAGE_THRESHOLD)
+    if grid_absent and not resumed:
+        defer_balancing_until_grid(source=source, reason="no_grid", client=client)
+        return
+
     with state_lock:
         auto_features["force_full_charge"] = True
         auto_features["force_full_source"] = source
         auto_features["force_full_start_ts"] = now_ts
         auto_features["bal_hold_start_ts"] = 0.0
-        soc_now = latest_data["battery_soc"]
-        cur_reg139 = latest_data["charge_stop_soc"]
-        saved_reg139 = auto_features["saved_charge_stop_soc"]
+        auto_features["bal_pending"] = False
+        auto_features["bal_pending_source"] = ""
         soc_txt = f"{soc_now}%" if soc_now is not None else "—"
-        if source == "weekly":
-            auto_features["bal_status_text"] = f"⚖️ Щотижневе балансування → 100% (зараз {soc_txt})"
+        if source != "manual":
+            auto_features["bal_status_text"] = f"⚖️ Планове балансування → 100% (зараз {soc_txt})"
         else:
             auto_features["bal_status_text"] = f"⚡ Заряд до 100% (ручний, зараз {soc_txt})"
+    _save_balancing_state()
 
     reg139_note = ""
     if saved_reg139 is not None:
@@ -386,9 +473,15 @@ def start_force_full_charge(source="manual", client=None):
     elif cur_reg139 is not None and 10 <= cur_reg139 < 100:
         reg139_note = f"⚙️ Ліміт інвертора (Reg 139): піднімається <b>{cur_reg139}% → 100%</b> (відновиться після завершення)\n"
 
-    ev_type = "weekly_bal_start" if source == "weekly" else "force_100_start"
-    title = "ЩОТИЖНЕВЕ БАЛАНСУВАННЯ АКБ" if source == "weekly" else "ПРИМУСОВИЙ ЗАРЯД ДО 100%"
-    logger.warning(f"⚖️ {title} activated (source={source}, hold={BALANCING_HOLD_MIN} min)")
+    ev_type = "bal_resumed" if resumed else ("scheduled_bal_start" if source != "manual" else "force_100_start")
+    if resumed:
+        title = "ВІДНОВЛЕННЯ БАЛАНСУВАННЯ АКБ (СВІТЛО З'ЯВИЛОСЬ)"
+    elif source != "manual":
+        title = f"ПЛАНОВЕ БАЛАНСУВАННЯ АКБ (РАЗ НА {BALANCING_INTERVAL_DAYS} ДН)"
+    else:
+        title = "ПРИМУСОВИЙ ЗАРЯД ДО 100%"
+
+    logger.warning(f"⚖️ {title} activated (source={source}, resumed={resumed}, hold={BALANCING_HOLD_MIN} min)")
     log_event(ev_type, latest_data["grid_voltage"], debounce["stable_status"], action_taken=ev_type)
     send_telegram(
         f"🔋 <b>{title}</b>\n\n"
@@ -401,14 +494,17 @@ def start_force_full_charge(source="manual", client=None):
     wake_event.set()
 
 def cancel_force_full_charge(client=None):
-    """Cancel active force 100% / weekly balancing mode and return to normal SoftOFF rules."""
+    """Cancel active or deferred (pending) force 100% / balancing mode and return to normal SoftOFF rules."""
     with state_lock:
-        if not auto_features["force_full_charge"]:
+        if not auto_features["force_full_charge"] and not auto_features["bal_pending"]:
             return False
         auto_features["force_full_charge"] = False
         auto_features["force_full_source"] = ""
         auto_features["bal_hold_start_ts"] = 0.0
+        auto_features["bal_pending"] = False
+        auto_features["bal_pending_source"] = ""
         saved_reg139 = auto_features["saved_charge_stop_soc"]
+    _save_balancing_state()
 
     reg139_note = f"⚙️ Ліміт інвертора (Reg 139) повертається до <b>{saved_reg139}%</b>.\n" if saved_reg139 is not None else ""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -424,9 +520,12 @@ def cancel_force_full_charge(client=None):
     wake_event.set()
     return True
 
-def evaluate_balancing_and_night_charge(soc, batt_v, batt_a, bms_max_a, ac_grid_a, now_str, client=None):
+def evaluate_balancing_and_night_charge(soc, batt_v, batt_a, bms_max_a, ac_grid_a, now_str,
+                                        is_grid_on=True, grid_confirmed_on=True, grid_confirmed_off=False,
+                                        temp_val=None, client=None):
     """
-    Evaluate Weekly Balancing + Force 100% hold completion, and Night Tariff Smart Start.
+    Evaluate Bi-Weekly/Periodic Balancing + Force 100% hold completion (with outage deferral & Reg 139 override),
+    and Night Tariff Smart Start.
     Returns (force_full_active: bool, night_charge_demand: bool).
     """
     now_dt = datetime.now()
@@ -435,17 +534,26 @@ def evaluate_balancing_and_night_charge(soc, batt_v, batt_a, bms_max_a, ac_grid_
     dow = (now_dt.weekday() + 1) % 7
     yday = now_dt.timetuple().tm_yday
 
-    # --- A. Weekly Balancing & Manual Force 100% ---
+    # --- A. Periodic Balancing (default every 14 days), Outage Deferral & Manual Force 100% ---
     with state_lock:
         force_active = auto_features["force_full_charge"]
         force_source = auto_features["force_full_source"]
         force_start_ts = auto_features["force_full_start_ts"]
         hold_start_ts = auto_features["bal_hold_start_ts"]
+        bal_pending = auto_features["bal_pending"]
+        bal_pending_source = auto_features["bal_pending_source"]
+        last_bal_done_ts = auto_features["last_bal_done_ts"]
         last_bal_yday = auto_features["last_bal_yday"]
 
     if force_active:
-        # 24h safety timeout
-        if (now_ts - force_start_ts) >= 86400:
+        # If grid outage confirmed during balancing -> defer until grid returns (do not waste 24h timeout)
+        if grid_confirmed_off:
+            defer_balancing_until_grid(source=force_source or "scheduled", reason="outage_during", client=client)
+            force_active = False
+            bal_pending = True
+            restore_charge_stop_soc(client, "paused_outage")
+        # 24h safety timeout (only while grid is present)
+        elif (now_ts - force_start_ts) >= 86400:
             with state_lock:
                 auto_features["force_full_charge"] = False
                 auto_features["force_full_source"] = ""
@@ -472,23 +580,30 @@ def evaluate_balancing_and_night_charge(soc, batt_v, batt_a, bms_max_a, ac_grid_
             held_min = int((now_ts - hold_start_ts) / 60.0)
             tail_done = (held_min >= 10 and batt_a is not None and abs(batt_a) < 1.5)
             if BALANCING_HOLD_MIN == 0 or held_min >= BALANCING_HOLD_MIN or tail_done:
-                src_label = "Щотижневе балансування" if force_source == "weekly" else "Примусовий заряд до 100%"
+                src_label = f"Планове балансування (раз на {BALANCING_INTERVAL_DAYS} дн)" if force_source != "manual" else "Примусовий заряд до 100%"
                 with state_lock:
                     auto_features["force_full_charge"] = False
                     auto_features["force_full_source"] = ""
                     auto_features["bal_hold_start_ts"] = 0.0
+                    auto_features["bal_pending"] = False
+                    auto_features["bal_pending_source"] = ""
+                    auto_features["last_bal_done_ts"] = now_ts
+                _save_balancing_state()
                 force_active = False
+                bal_pending = False
+                last_bal_done_ts = now_ts
                 restored_soc = restore_charge_stop_soc(client, "completed")
                 reg139_line = f"⚙️ Ліміт інвертора (Reg 139) відновлено: <b>{restored_soc}%</b>\n" if restored_soc is not None else ""
                 v_str = f"{batt_v:.2f} В" if batt_v is not None else "—"
                 a_str = f"{batt_a:.1f} А" if batt_a is not None else "—"
-                logger.info(f"✅ {src_label} completed (100% SOC, held {held_min} min).")
+                logger.info(f"✅ {src_label} completed (100% SOC, held {held_min} min). Next scheduled in {BALANCING_INTERVAL_DAYS} days.")
                 log_event("force_100_done", latest_data["grid_voltage"], debounce["stable_status"], action_taken="force_100_done")
                 send_telegram(
                     f"✅ <b>{src_label} ЗАВЕРШЕНО!</b>\n\n"
                     f"🔋 Батарея: <b>100%</b> ({v_str}, {a_str})\n"
                     f"⏱️ Витримка балансування: <b>{held_min} хв</b>\n"
                     f"{reg139_line}"
+                    f"📅 Наступне планове балансування: через <b>{BALANCING_INTERVAL_DAYS} дн</b>\n"
                     f"🔌 Повернення до штатного режиму SoftOFF.\n"
                     f"🕒 Час: {now_str}"
                 )
@@ -501,29 +616,58 @@ def evaluate_balancing_and_night_charge(soc, batt_v, batt_a, bms_max_a, ac_grid_
             with state_lock:
                 if soc < 98:
                     auto_features["bal_hold_start_ts"] = 0.0
-                if force_source == "weekly":
-                    auto_features["bal_status_text"] = f"⚖️ Щотижневе балансування → 100% (зараз {soc}%)"
+                if force_source != "manual":
+                    auto_features["bal_status_text"] = f"⚖️ Планове балансування → 100% (зараз {soc}%)"
                 else:
                     auto_features["bal_status_text"] = f"⚡ Заряд до 100% (ручний, зараз {soc}%)"
 
-    # Check weekly schedule trigger (only if not already active)
-    if not force_active:
+    # Resume deferred balancing as soon as grid power is confirmed back (and battery is not cold-blocked)
+    if (not force_active) and bal_pending:
+        cold_blocked = (temp_val is not None and temp_val < BATTERY_COLD_THRESHOLD)
+        if grid_confirmed_on and not cold_blocked:
+            start_force_full_charge(source=bal_pending_source or "scheduled", client=client, resumed=True)
+            force_active = True
+            bal_pending = False
+            ensure_charge_stop_soc_100(client)
+        else:
+            with state_lock:
+                if cold_blocked and grid_confirmed_on:
+                    auto_features["bal_status_text"] = f"❄️ Відкладено (холод АКБ {temp_val:.1f}°C < {BATTERY_COLD_THRESHOLD:.1f}°C)"
+                else:
+                    auto_features["bal_status_text"] = f"⏳ Відкладено до появи світла (100% + {BALANCING_HOLD_MIN} хв)"
+
+    # Check periodic schedule trigger (default: every 14 days / 2 weeks)
+    if (not force_active) and (not bal_pending):
         if BALANCING_ENABLED:
             sched_str = f"{DAY_NAMES_UK[BALANCING_DAY_OF_WEEK]} {BALANCING_HOUR:02d}:00"
-            if dow == BALANCING_DAY_OF_WEEK and now_dt.hour == BALANCING_HOUR and last_bal_yday != yday:
+            due = _is_balancing_due(now_ts, last_bal_done_ts, BALANCING_INTERVAL_DAYS)
+            on_slot = (dow == BALANCING_DAY_OF_WEEK and now_dt.hour == BALANCING_HOUR and last_bal_yday != yday)
+            overdue_catchup = (last_bal_done_ts > 0 and (now_ts - last_bal_done_ts) >= (BALANCING_INTERVAL_DAYS + 1) * 86400.0 and last_bal_yday != yday)
+            if due and (on_slot or overdue_catchup):
                 with state_lock:
                     auto_features["last_bal_yday"] = yday
-                start_force_full_charge("weekly", client=client)
-                force_active = True
-                ensure_charge_stop_soc_100(client)
+                if is_grid_on:
+                    start_force_full_charge("scheduled", client=client)
+                    force_active = True
+                    ensure_charge_stop_soc_100(client)
+                else:
+                    defer_balancing_until_grid(source="scheduled", reason="no_grid", client=client)
+                    bal_pending = True
             else:
+                if last_bal_done_ts > 0:
+                    days_left = max(0, BALANCING_INTERVAL_DAYS - int((now_ts - last_bal_done_ts) // 86400))
+                    next_hint = f", через ~{days_left} дн" if days_left > 0 else ", скоро"
+                else:
+                    next_hint = ""
                 with state_lock:
-                    auto_features["bal_status_text"] = f"За розкладом: {sched_str} (+{BALANCING_HOLD_MIN} хв)"
+                    auto_features["bal_status_text"] = (
+                        f"Раз на {BALANCING_INTERVAL_DAYS} дн ({sched_str}{next_hint}, +{BALANCING_HOLD_MIN} хв)"
+                    )
         else:
             with state_lock:
                 auto_features["bal_status_text"] = "Вимкнено"
 
-    # If balancing is NOT active, ensure any previously saved Reg 139 override is restored (handles cancel / restart / retry)
+    # If balancing is NOT active, ensure any previously saved Reg 139 override is restored (handles cancel / pause / restart / retry)
     if not force_active:
         restore_charge_stop_soc(client, "inactive")
 
@@ -618,12 +762,6 @@ def evaluate_rules(client):
         logger.warning(f"⚠️ Freeze State Active: MQTT telemetry is stale or missing! (Grid: {v_val}V, SOC: {soc_val}%, Switch: {running_val})")
         return
 
-    # Evaluate Weekly Balancing / Force 100% and Night Tariff Smart Start
-    force_full_active, night_charge_demand = evaluate_balancing_and_night_charge(
-        soc_val, batt_v, batt_a, bms_max_a, ac_grid_a, current_time_str, client=client
-    )
-    publish_automation_state(client)
-
     # Determine current sample state
     is_grid_on = v_val >= GRID_VOLTAGE_THRESHOLD
     current_sample = "closed" if is_grid_on else "open"
@@ -648,6 +786,19 @@ def evaluate_rules(client):
         debounce["outage_alert_sent"] = False
     elif debounce["stable_status"] == "СВІТЛА НЕМАЄ":
         debounce["restored_alert_sent"] = False
+
+    # Evaluate Periodic Balancing (bi-weekly) / Outage Deferral / Force 100% and Night Tariff Smart Start
+    grid_confirmed_on = (debounce["stable_status"] == "СВІТЛО Є" and debounce["consecutive_count"] >= 2)
+    grid_confirmed_off = (debounce["stable_status"] == "СВІТЛА НЕМАЄ" and debounce["consecutive_count"] >= 2)
+    force_full_active, night_charge_demand = evaluate_balancing_and_night_charge(
+        soc_val, batt_v, batt_a, bms_max_a, ac_grid_a, current_time_str,
+        is_grid_on=is_grid_on,
+        grid_confirmed_on=grid_confirmed_on,
+        grid_confirmed_off=grid_confirmed_off,
+        temp_val=temp_val,
+        client=client
+    )
+    publish_automation_state(client)
         
     temp_str = f" | Temp: {temp_val:.1f}°C" if temp_val is not None else ""
     logger.info(f"Grid Status: {sample_text} ({v_val:.1f}V) | Stable: {debounce['stable_status']} (count={debounce['consecutive_count']}) | Inverter: {'ON' if running_val else 'OFF'} | Battery: {soc_val}%{temp_str}")
@@ -747,7 +898,7 @@ def evaluate_rules(client):
                 with state_lock:
                     force_src = auto_features["force_full_source"]
                 if need_charge_force:
-                    reason_short = "Щотижневе балансування 100%" if force_src == "weekly" else "Примусовий заряд до 100%"
+                    reason_short = f"Планове балансування 100% (раз на {BALANCING_INTERVAL_DAYS} дн)" if force_src != "manual" else "Примусовий заряд до 100%"
                 elif need_charge_night:
                     reason_short = f"Нічний тариф (ціль {NIGHT_CHARGE_TARGET_SOC}%)"
                 else:
@@ -977,10 +1128,7 @@ def polling_loop(client):
 
 def main():
     logger.info("Starting MQTT Power Monitor service daemon...")
-    saved_r139 = _load_saved_reg139()
-    if saved_r139 is not None:
-        with state_lock:
-            auto_features["saved_charge_stop_soc"] = saved_r139
+    _load_balancing_state()
     import random
     client_id = f"mqtt_power_monitor_local_{random.randint(1000, 9999)}"
     try:

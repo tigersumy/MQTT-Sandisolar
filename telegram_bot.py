@@ -289,7 +289,7 @@ def build_status_card():
 
     auto_st = get_auto_state()
     extra_auto_lines = ""
-    if auto_st.get("force_full_charge"):
+    if auto_st.get("force_full_charge") or auto_st.get("bal_pending"):
         extra_auto_lines += f"\n⚖️ <b>Режим:</b> {auto_st.get('bal_status_text', 'Заряд до 100%')}"
     elif auto_st.get("nc_state") in ("CHARGING", "WAITING"):
         extra_auto_lines += f"\n🌙 <b>Нічний заряд:</b> {auto_st.get('nc_status_text', '')}"
