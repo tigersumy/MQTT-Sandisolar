@@ -211,7 +211,8 @@ MAIN_KEYBOARD = {
         [{"text": "🔋 Батарея"}, {"text": "⚡ Мережа"}],
         [{"text": "☀️ Сонце"}, {"text": "🏠 Споживання"}],
         [{"text": "🌡 Температури"}, {"text": "⚙️ Автоматика"}],
-        [{"text": "⚖️ Зарядити до 100%"}, {"text": "✖️ Скасувати 100%"}]
+        [{"text": "⚖️ Зарядити до 100%"}, {"text": "✖️ Скасувати 100%"}],
+        [{"text": "🌙 Нічний УВІМК"}, {"text": "🌙 Нічний ВИМК"}]
     ],
     "resize_keyboard": True,
     "is_persistent": True
@@ -595,7 +596,7 @@ def handle_incoming_message(chat_id, user_name, text):
         else:
             msg = "❌ Не вдалося надіслати команду: немає з'єднання з локальним MQTT-брокером."
         send_telegram_message(chat_id, msg, reply_markup=MAIN_KEYBOARD)
-    elif cmd in ["/night_on", "🌙 нічний заряд увімк"]:
+    elif cmd in ["/night_on", "🌙 нічний увімк", "нічний увімк", "🌙 нічний заряд увімк"]:
         if publish_auto_command("night_on"):
             auto_st = get_auto_state()
             sh = auto_st.get("nc_start_hour", 23)
@@ -612,7 +613,7 @@ def handle_incoming_message(chat_id, user_name, text):
         else:
             msg = "❌ Не вдалося надіслати команду: немає з'єднання з локальним MQTT-брокером."
         send_telegram_message(chat_id, msg, reply_markup=MAIN_KEYBOARD)
-    elif cmd in ["/night_off", "🌙 нічний заряд вимк"]:
+    elif cmd in ["/night_off", "🌙 нічний вимк", "нічний вимк", "🌙 нічний заряд вимк"]:
         if publish_auto_command("night_off"):
             msg = (
                 f"🌙 <b>Нічний заряд ВИМКНЕНО.</b>\n"
