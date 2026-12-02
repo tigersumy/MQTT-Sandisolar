@@ -500,6 +500,8 @@ def build_auto_card():
     auto_st = get_auto_state()
     bal_status = auto_st.get("bal_status_text", "Очікування даних демона...")
     nc_status = auto_st.get("nc_status_text", "Очікування даних демона...")
+    drift_v = auto_st.get("bal_drift_v", 50.0)
+    drift_txt = f"&lt; {drift_v:.1f} В при SOC ≥ 45% → калібрування 100%" if drift_v and drift_v > 35.0 else "Вимкнено"
 
     msg = (
         f"⚙️ <b>Параметри та статус автоматики захисту</b>\n"
@@ -512,6 +514,7 @@ def build_auto_card():
         f"  • Вимкнення інвертора (SoftOFF) при поверненні світла: <b>SOC ≥ {BATTERY_SOC_THRESHOLD}%</b>\n"
         f"  • Примусовий заряд при наявності світла: <b>SOC &lt; {GRID_CHARGE_SOC_THRESHOLD}%</b>\n"
         f"  • Зимовий захист АКБ від холоду: <b>&lt; 3.0 °C</b> ({cold_state})\n"
+        f"  • 🩺 Захист від дрейфу SOC (JK BMS): <b>{drift_txt}</b>\n"
         f"  • Поріг розпізнавання аварії мережі: <b>&lt; 100.0 В</b> (2 цикли дебаунсу)\n"
         f"  • ⚖️ <b>Балансування АКБ (100%):</b> {bal_status}\n"
         f"  • 🌙 <b>Нічний заряд (двозонний):</b> {nc_status}\n\n"

@@ -81,6 +81,8 @@ BALANCING_INTERVAL_DAYS = _env_int("BALANCING_INTERVAL_DAYS", 14, 1, 60)  # Days
 BALANCING_DAY_OF_WEEK = _env_int("BALANCING_DAY_OF_WEEK", 0, 0, 6)      # 0=Нд, 1=Пн, 2=Вт, 3=Ср, 4=Чт, 5=Пт, 6=Сб
 BALANCING_HOUR = _env_int("BALANCING_HOUR", 2, 0, 23)                   # Local hour to start balancing (0..23)
 BALANCING_HOLD_MIN = _env_int("BALANCING_HOLD_MIN", 30, 0, 180)         # Minutes to hold at 100% SOC before SoftOFF
+BATTERY_DRIFT_VOLTAGE = float(os.getenv("BATTERY_DRIFT_VOLTAGE", "50.0")) # V (16S LiFePO4): if V < 50.0V while SOC >= 45% (2x), trigger 100% calibration (0 = off)
+BATTERY_DRIFT_MIN_SOC = _env_int("BATTERY_DRIFT_MIN_SOC", 45, 20, 90)   # Min BMS SOC to classify low voltage as Coulomb-counter drift
 
 # Night Tariff Charge with Smart Start (Dual-Zone Meter)
 NIGHT_CHARGE_ENABLED = _env_bool("NIGHT_CHARGE_ENABLED", False)
@@ -132,7 +134,9 @@ debounce = {
     "outage_alert_sent": False,  # Track if outage notification was sent
     "restored_alert_sent": True, # Track if restored notification was sent (True initially to prevent alert on startup)
     "last_battery_alert_step": None,  # Track battery low alerts (50, 40, 30, 20, 10)
-    "cold_battery_alert_sent": False  # Track cold battery alert
+    "cold_battery_alert_sent": False, # Track cold battery alert
+    "drift_consecutive": 0,           # Consecutive low-voltage + high-SOC samples (BMS drift detector)
+    "drift_alert_sent": False         # Latch to avoid repeated drift alerts until voltage recovers
 }
 
 # Periodic Balancing & Night Charge State
@@ -407,6 +411,7 @@ def publish_automation_state(client):
                 "bal_day_name": DAY_NAMES_UK[BALANCING_DAY_OF_WEEK],
                 "bal_hour": BALANCING_HOUR,
                 "bal_hold_min": BALANCING_HOLD_MIN,
+                "bal_drift_v": BATTERY_DRIFT_VOLTAGE,
                 "bal_status_text": auto_features["bal_status_text"],
                 "last_bal_done_ts": int(auto_features["last_bal_done_ts"]),
                 "saved_charge_stop_soc": auto_features["saved_charge_stop_soc"],
@@ -448,6 +453,10 @@ def defer_balancing_until_grid(source="scheduled", reason="no_grid", client=None
         title = "БАЛАНСУВАННЯ ПРИЗУПИНЕНО (ЗНИКЛО СВІТЛО)"
         desc = f"{src_label} перервано через відсутність мережі та перенесено."
         ev_type = "bal_paused_outage"
+    elif source == "drift_calib":
+        title = "КАЛІБРУВАННЯ BMS ВІДКЛАДЕНО (НЕМАЄ СВІТЛА)"
+        desc = "Виявлено розкалібрування SOC BMS (низька напруга АКБ при високому SOC) — калібрувальний заряд поставлено в чергу."
+        ev_type = "bal_deferred_drift"
     else:
         title = "БАЛАНСУВАННЯ ВІДКЛАДЕНО (НЕМАЄ СВІТЛА)"
         desc = f"{src_label} поставлено в чергу — зараз відсутня міська мережа."
@@ -501,9 +510,11 @@ def start_force_full_charge(source="manual", client=None, resumed=False):
     elif cur_reg139 is not None and 10 <= cur_reg139 < 100:
         reg139_note = f"⚙️ Ліміт інвертора (Reg 139): піднімається <b>{cur_reg139}% → 100%</b> (відновиться після завершення)\n"
 
-    ev_type = "bal_resumed" if resumed else ("scheduled_bal_start" if source != "manual" else "force_100_start")
+    ev_type = "bal_resumed" if resumed else ("drift_calib_start" if source == "drift_calib" else ("scheduled_bal_start" if source != "manual" else "force_100_start"))
     if resumed:
         title = "ВІДНОВЛЕННЯ БАЛАНСУВАННЯ АКБ (СВІТЛО З'ЯВИЛОСЬ)"
+    elif source == "drift_calib":
+        title = "КАЛІБРУВАЛЬНИЙ ЗАРЯД 100% (ДРЕЙФ SOC BMS)"
     elif source != "manual":
         title = f"ПЛАНОВЕ БАЛАНСУВАННЯ АКБ (РАЗ НА {BALANCING_INTERVAL_DAYS} ДН)"
     else:
@@ -663,6 +674,37 @@ def evaluate_balancing_and_night_charge(soc, batt_v, batt_a, bms_max_a, ac_grid_
                     auto_features["bal_status_text"] = f"❄️ Відкладено (холод АКБ {temp_val:.1f}°C < {BATTERY_COLD_THRESHOLD:.1f}°C)"
                 else:
                     auto_features["bal_status_text"] = f"⏳ Відкладено до появи світла (100% + {BALANCING_HOLD_MIN} хв)"
+
+    # Check BMS SOC Drift Guard (Voltage Anti-Drift Protection for JK-PB / Coulomb-counter BMS)
+    if BATTERY_DRIFT_VOLTAGE > 35.0 and batt_v is not None and batt_v > 35.0:
+        if batt_v < BATTERY_DRIFT_VOLTAGE and soc >= BATTERY_DRIFT_MIN_SOC:
+            debounce["drift_consecutive"] = debounce.get("drift_consecutive", 0) + 1
+            if debounce["drift_consecutive"] >= 2 and (not force_active) and (not bal_pending) and (not debounce.get("drift_alert_sent", False)):
+                debounce["drift_alert_sent"] = True
+                logger.warning(
+                    f"⚠️ BMS SOC DRIFT DETECTED! Battery voltage={batt_v:.2f}V (< {BATTERY_DRIFT_VOLTAGE:.1f}V) "
+                    f"while BMS reports SOC={soc}% (>= {BATTERY_DRIFT_MIN_SOC}%). Triggering 100% calibration charge!"
+                )
+                log_event("bms_soc_drift_detected", latest_data["grid_voltage"], debounce["stable_status"],
+                          action_taken="trigger_drift_calib", error_msg=f"V={batt_v:.2f}V, SOC={soc}%")
+                send_telegram(
+                    f"⚠️ <b>ПІДОЗРА НА РОЗКАЛІБРУВАННЯ SOC BMS!</b>\n\n"
+                    f"🔋 BMS показує: <b>{soc}%</b>, але реальна напруга АКБ вже <b>{batt_v:.2f} В</b> (&lt; {BATTERY_DRIFT_VOLTAGE:.1f} В)\n"
+                    f"🩺 <i>Ймовірний дрейф кулонометра BMS (типово для JK BMS без повних циклів до 100%).</i>\n"
+                    f"⚡ Автоматично ініційовано позачерговий калібрувальний заряд до <b>100% + {BALANCING_HOLD_MIN} хв</b>.\n"
+                    f"🕒 Час: {now_str}"
+                )
+                if is_grid_on:
+                    start_force_full_charge("drift_calib", client=client)
+                    force_active = True
+                    ensure_charge_stop_soc_100(client)
+                else:
+                    defer_balancing_until_grid(source="drift_calib", reason="no_grid", client=client)
+                    bal_pending = True
+        else:
+            debounce["drift_consecutive"] = 0
+            if batt_v >= BATTERY_DRIFT_VOLTAGE + 1.5 and (not force_active) and (not bal_pending):
+                debounce["drift_alert_sent"] = False
 
     # Check periodic schedule trigger (default: every 14 days / 2 weeks)
     if (not force_active) and (not bal_pending):
@@ -1021,34 +1063,38 @@ def evaluate_rules(client):
                 logger.info(f"🌙 Inverter OFF blocked (Night Tariff Charge): SOC ({soc_val}%) < target {auto_features['nc_target_soc']}%")
                 log_event("trigger_inverter_off_blocked_night", v_val, "СВІТЛО Є", "block_off_night_charge")
             elif soc_val >= BATTERY_SOC_THRESHOLD:
-                logger.warning(f"🔌 Power is restored & Battery SOC ({soc_val}%) >= {BATTERY_SOC_THRESHOLD}% -> Sending OFF command.")
-                try:
-                    control_inverter(client, turn_on=False)
-                    log_event("trigger_inverter_off", v_val, "СВІТЛО Є", "inverter_off")
-                    debounce["restored_alert_sent"] = True
-                    
-                    msg = (
-                        f"🔌 <b>ІНВЕРТОР ВИМКНЕНО</b>\n\n"
-                        f"Причина: 2× «СВІТЛО Є» + Running + SOC≥{BATTERY_SOC_THRESHOLD}%\n"
-                        f"Датчик: Power\n"
-                        f"Статус: СВІТЛО Є ({v_val:.1f}V)\n"
-                        f"Інвертор був: running\n"
-                        f"Батарея: {soc_val}%\n"
-                        f"Час: {current_time_str}"
-                    )
-                    send_telegram(msg)
-                except Exception as e:
-                    err_msg = str(e)
-                    logger.error(f"❌ Failed to turn OFF inverter: {err_msg}")
-                    log_event("trigger_inverter_off_failed", v_val, "СВІТЛО Є", "inverter_off", error_msg=err_msg)
-                    
-                    msg = (
-                        f"❌ <b>ПОМИЛКА ВИМКНЕННЯ ІНВЕРТОРА</b>\n\n"
-                        f"Причина: 2× «СВІТЛО Є» + Running\n"
-                        f"Помилка: {err_msg}\n"
-                        f"Час: {current_time_str}"
-                    )
-                    send_telegram(msg)
+                if BATTERY_DRIFT_VOLTAGE > 35.0 and batt_v is not None and 35.0 < batt_v < BATTERY_DRIFT_VOLTAGE:
+                    logger.warning(f"🩺 SoftOFF blocked by Voltage Anti-Drift Guard: V_batt={batt_v:.2f}V < {BATTERY_DRIFT_VOLTAGE:.1f}V despite SOC={soc_val}%")
+                    log_event("trigger_inverter_off_blocked_drift", v_val, "СВІТЛО Є", "block_off_low_voltage_drift")
+                else:
+                    logger.warning(f"🔌 Power is restored & Battery SOC ({soc_val}%) >= {BATTERY_SOC_THRESHOLD}% -> Sending OFF command.")
+                    try:
+                        control_inverter(client, turn_on=False)
+                        log_event("trigger_inverter_off", v_val, "СВІТЛО Є", "inverter_off")
+                        debounce["restored_alert_sent"] = True
+                        
+                        msg = (
+                            f"🔌 <b>ІНВЕРТОР ВИМКНЕНО</b>\n\n"
+                            f"Причина: 2× «СВІТЛО Є» + Running + SOC≥{BATTERY_SOC_THRESHOLD}%\n"
+                            f"Датчик: Power\n"
+                            f"Статус: СВІТЛО Є ({v_val:.1f}V)\n"
+                            f"Інвертор був: running\n"
+                            f"Батарея: {soc_val}%\n"
+                            f"Час: {current_time_str}"
+                        )
+                        send_telegram(msg)
+                    except Exception as e:
+                        err_msg = str(e)
+                        logger.error(f"❌ Failed to turn OFF inverter: {err_msg}")
+                        log_event("trigger_inverter_off_failed", v_val, "СВІТЛО Є", "inverter_off", error_msg=err_msg)
+                        
+                        msg = (
+                            f"❌ <b>ПОМИЛКА ВИМКНЕННЯ ІНВЕРТОРА</b>\n\n"
+                            f"Причина: 2× «СВІТЛО Є» + Running\n"
+                            f"Помилка: {err_msg}\n"
+                            f"Час: {current_time_str}"
+                        )
+                        send_telegram(msg)
             else:
                 # Blocked from turning off (charging battery)
                 logger.info(f"🛑 Inverter OFF blocked: Battery SOC ({soc_val}%) < {BATTERY_SOC_THRESHOLD}%")
