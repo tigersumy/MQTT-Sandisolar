@@ -515,9 +515,13 @@ def build_auto_card():
         f"  • Поріг розпізнавання аварії мережі: <b>&lt; 100.0 В</b> (2 цикли дебаунсу)\n"
         f"  • ⚖️ <b>Балансування АКБ (100%):</b> {bal_status}\n"
         f"  • 🌙 <b>Нічний заряд (двозонний):</b> {nc_status}\n\n"
-        f"🕹 <b>Керування балансуванням:</b>\n"
+        f"🕹 <b>Керування балансуванням та нічним зарядом:</b>\n"
         f"  • /charge100 (кнопка <b>⚖️ Зарядити до 100%</b>) — повний заряд + витримка\n"
-        f"  • /cancel100 (кнопка <b>✖️ Скасувати 100%</b>) — повернутися до SoftOFF\n\n"
+        f"  • /cancel100 (кнопка <b>✖️ Скасувати 100%</b>) — повернутися до SoftOFF\n"
+        f"  • /night_on / /night_off — увімк./вимк. нічний тариф (двозонний)\n"
+        f"  • <code>/night_soc 95</code> — цільовий SOC для нічного заряду (50–100%)\n"
+        f"  • <code>/night_smart on</code> / <code>off</code> — розумний старт перед ранком\n"
+        f"  • <code>/night_window 23 7</code> — години нічного вікна (старт кінець)\n\n"
         f"📝 <b>Остання зафіксована подія:</b>\n<code>{last_event_text}</code>"
     )
     return msg
@@ -536,6 +540,10 @@ def build_help_card():
         f"• <b>/auto</b> — Стан та пороги автоматичних правил (вкл. балансування і нічний заряд)\n"
         f"• <b>/charge100</b> (або <b>/balance</b>) — Зарядити АКБ до 100% (балансування комірок)\n"
         f"• <b>/cancel100</b> — Скасувати примусовий заряд до 100%\n"
+        f"• <b>/night_on</b> / <b>/night_off</b> — Увімк./вимк. нічний заряд (двозонний тариф)\n"
+        f"• <b>/night_soc 95</b> — Цільовий SOC для нічного заряду (50–100%)\n"
+        f"• <b>/night_smart on|off</b> — Увімк./вимк. «Розумний старт» вночі\n"
+        f"• <b>/night_window 23 7</b> — Встановити нічне вікно (години)\n"
         f"• <b>/menu</b> — Показати головні кнопки меню\n\n"
         f"💡 <i>Ви також можете користуватися зручною клавіатурою з кнопками внизу!</i>"
     )
@@ -583,6 +591,80 @@ def handle_incoming_message(chat_id, user_name, text):
             )
         else:
             msg = "❌ Не вдалося надіслати команду: немає з'єднання з локальним MQTT-брокером."
+        send_telegram_message(chat_id, msg, reply_markup=MAIN_KEYBOARD)
+    elif cmd in ["/night_on", "🌙 нічний заряд увімк"]:
+        if publish_auto_command("night_on"):
+            auto_st = get_auto_state()
+            sh = auto_st.get("nc_start_hour", 23)
+            eh = auto_st.get("nc_end_hour", 7)
+            soc_t = auto_st.get("nc_target_soc", 95)
+            smrt = "Увімкнено" if auto_st.get("nc_smart_start", True) else "Вимкнено"
+            msg = (
+                f"🌙 <b>Нічний заряд (двозонний тариф) УВІМКНЕНО!</b>\n\n"
+                f"🕒 Вікно: <b>{sh:02d}:00 – {eh:02d}:00</b>\n"
+                f"🎯 Цільовий SOC: <b>{soc_t}%</b>\n"
+                f"🧠 Розумний старт: <b>{smrt}</b>\n"
+                f"<i>Налаштування збережено (діє після перезапуску).</i>"
+            )
+        else:
+            msg = "❌ Не вдалося надіслати команду: немає з'єднання з локальним MQTT-брокером."
+        send_telegram_message(chat_id, msg, reply_markup=MAIN_KEYBOARD)
+    elif cmd in ["/night_off", "🌙 нічний заряд вимк"]:
+        if publish_auto_command("night_off"):
+            msg = (
+                f"🌙 <b>Нічний заряд ВИМКНЕНО.</b>\n"
+                f"Повернення до штатних порогів автоматики (SoftOFF ≥ {BATTERY_SOC_THRESHOLD}%)."
+            )
+        else:
+            msg = "❌ Не вдалося надіслати команду: немає з'єднання з локальним MQTT-брокером."
+        send_telegram_message(chat_id, msg, reply_markup=MAIN_KEYBOARD)
+    elif cmd.startswith("/night_soc"):
+        parts = cmd.split()
+        if len(parts) >= 2:
+            try:
+                val = int(parts[1])
+                if 50 <= val <= 100:
+                    if publish_auto_command(json.dumps({"cmd": "night_soc", "val": val})):
+                        msg = f"🌙 <b>Цільовий SOC нічного заряду встановлено: {val}%</b>"
+                    else:
+                        msg = "❌ Немає з'єднання з локальним MQTT-брокером."
+                else:
+                    msg = "⚠️ Вкажіть значення від 50 до 100%, наприклад: <code>/night_soc 95</code>"
+            except ValueError:
+                msg = "⚠️ Невірний формат. Приклад: <code>/night_soc 95</code>"
+        else:
+            msg = "⚠️ Вкажіть цільовий SOC (50–100%), наприклад: <code>/night_soc 95</code>"
+        send_telegram_message(chat_id, msg, reply_markup=MAIN_KEYBOARD)
+    elif cmd.startswith("/night_smart"):
+        parts = cmd.split()
+        if len(parts) >= 2 and parts[1] in ("on", "1", "true", "увімк", "off", "0", "false", "вимк"):
+            en = parts[1] in ("on", "1", "true", "увімк")
+            if publish_auto_command(json.dumps({"cmd": "night_smart", "val": en})):
+                msg = (
+                    f"🧠 <b>«Розумний старт» нічного заряду: {'УВІМКНЕНО' if en else 'ВИМКНЕНО'}</b>\n"
+                    f"{'Заряд стартуватиме з розрахунком закінчити перед ранком.' if en else 'Заряд стартуватиме одразу на початку нічного вікна.'}"
+                )
+            else:
+                msg = "❌ Немає з'єднання з локальним MQTT-брокером."
+        else:
+            msg = "⚠️ Використовуйте: <code>/night_smart on</code> або <code>/night_smart off</code>"
+        send_telegram_message(chat_id, msg, reply_markup=MAIN_KEYBOARD)
+    elif cmd.startswith("/night_window"):
+        parts = cmd.split()
+        if len(parts) >= 3:
+            try:
+                sh, eh = int(parts[1]), int(parts[2])
+                if 0 <= sh <= 23 and 0 <= eh <= 23:
+                    if publish_auto_command(json.dumps({"cmd": "night_window", "start": sh, "end": eh})):
+                        msg = f"🕒 <b>Нічне тарифне вікно збережено: {sh:02d}:00 – {eh:02d}:00</b>"
+                    else:
+                        msg = "❌ Немає з'єднання з локальним MQTT-брокером."
+                else:
+                    msg = "⚠️ Години мають бути від 0 до 23. Приклад: <code>/night_window 23 7</code>"
+            except ValueError:
+                msg = "⚠️ Невірний формат. Приклад: <code>/night_window 23 7</code>"
+        else:
+            msg = "⚠️ Вкажіть годину початку та кінця (0–23), наприклад: <code>/night_window 23 7</code>"
         send_telegram_message(chat_id, msg, reply_markup=MAIN_KEYBOARD)
     else:
         msg = f"❓ Команда <code>{text_clean}</code> не розпізнана.\n\nСкористайтеся кнопками внизу або надішліть /help."

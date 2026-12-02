@@ -150,6 +150,12 @@ auto_features = {
     "nc_state": "OFF",             # "OFF", "DAY", "DONE", "WAITING", "CHARGING"
     "nc_status_text": "Вимкнено",
     "nc_planned_start": "—",
+    "nc_enabled": NIGHT_CHARGE_ENABLED,
+    "nc_start_hour": NIGHT_CHARGE_START_HOUR,
+    "nc_end_hour": NIGHT_CHARGE_END_HOUR,
+    "nc_target_soc": NIGHT_CHARGE_TARGET_SOC,
+    "nc_smart_start": NIGHT_CHARGE_SMART_START,
+    "nc_margin_min": NIGHT_CHARGE_MARGIN_MIN,
 }
 
 DAY_NAMES_UK = ["Нд", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"]
@@ -247,20 +253,34 @@ def _load_balancing_state():
         bal_pending = bool(data.get("bal_pending", False))
         bal_pending_source = str(data.get("bal_pending_source", "scheduled") or "scheduled")
         last_done_ts = float(data.get("last_bal_done_ts", 0.0) or 0.0)
+        nc_saved = data.get("night_cfg") if isinstance(data.get("night_cfg"), dict) else {}
         with state_lock:
             auto_features["saved_charge_stop_soc"] = saved_r139
             auto_features["bal_pending"] = bal_pending
             auto_features["bal_pending_source"] = bal_pending_source if bal_pending else ""
             auto_features["last_bal_done_ts"] = last_done_ts
+            if "enabled" in nc_saved:
+                auto_features["nc_enabled"] = bool(nc_saved["enabled"])
+            if "start_hour" in nc_saved:
+                auto_features["nc_start_hour"] = max(0, min(23, int(nc_saved["start_hour"])))
+            if "end_hour" in nc_saved:
+                auto_features["nc_end_hour"] = max(0, min(23, int(nc_saved["end_hour"])))
+            if "target_soc" in nc_saved:
+                auto_features["nc_target_soc"] = max(50, min(100, int(nc_saved["target_soc"])))
+            if "smart_start" in nc_saved:
+                auto_features["nc_smart_start"] = bool(nc_saved["smart_start"])
+            if "margin_min" in nc_saved:
+                auto_features["nc_margin_min"] = max(0, min(120, int(nc_saved["margin_min"])))
         logger.info(
-            f"📂 Loaded persisted balancing state: saved_reg139={saved_r139}, "
-            f"pending={bal_pending} ({bal_pending_source}), last_done_ts={int(last_done_ts)}"
+            f"📂 Loaded persisted balancing/night state: saved_reg139={saved_r139}, "
+            f"pending={bal_pending} ({bal_pending_source}), last_done_ts={int(last_done_ts)}, "
+            f"night_en={auto_features['nc_enabled']} ({auto_features['nc_start_hour']:02d}:00-{auto_features['nc_end_hour']:02d}:00, target={auto_features['nc_target_soc']}%)"
         )
     except Exception as e:
         logger.warning(f"Failed to read {state_path}: {e}")
 
 def _save_balancing_state():
-    """Persist balancing state atomically so it survives daemon restarts."""
+    """Persist balancing & runtime night charge state atomically so it survives daemon restarts."""
     try:
         with state_lock:
             payload = {
@@ -268,6 +288,14 @@ def _save_balancing_state():
                 "bal_pending": bool(auto_features["bal_pending"]),
                 "bal_pending_source": auto_features["bal_pending_source"],
                 "last_bal_done_ts": float(auto_features["last_bal_done_ts"]),
+                "night_cfg": {
+                    "enabled": bool(auto_features["nc_enabled"]),
+                    "start_hour": int(auto_features["nc_start_hour"]),
+                    "end_hour": int(auto_features["nc_end_hour"]),
+                    "target_soc": int(auto_features["nc_target_soc"]),
+                    "smart_start": bool(auto_features["nc_smart_start"]),
+                    "margin_min": int(auto_features["nc_margin_min"]),
+                },
             }
         os.makedirs(LOG_DIR, exist_ok=True)
         tmp_path = BALANCING_STATE_FILE + ".tmp"
@@ -383,12 +411,12 @@ def publish_automation_state(client):
                 "last_bal_done_ts": int(auto_features["last_bal_done_ts"]),
                 "saved_charge_stop_soc": auto_features["saved_charge_stop_soc"],
                 "charge_stop_soc": latest_data["charge_stop_soc"],
-                "nc_enabled": NIGHT_CHARGE_ENABLED,
-                "nc_start_hour": NIGHT_CHARGE_START_HOUR,
-                "nc_end_hour": NIGHT_CHARGE_END_HOUR,
-                "nc_target_soc": NIGHT_CHARGE_TARGET_SOC,
-                "nc_smart_start": NIGHT_CHARGE_SMART_START,
-                "nc_margin_min": NIGHT_CHARGE_MARGIN_MIN,
+                "nc_enabled": auto_features["nc_enabled"],
+                "nc_start_hour": auto_features["nc_start_hour"],
+                "nc_end_hour": auto_features["nc_end_hour"],
+                "nc_target_soc": auto_features["nc_target_soc"],
+                "nc_smart_start": auto_features["nc_smart_start"],
+                "nc_margin_min": auto_features["nc_margin_min"],
                 "nc_state": auto_features["nc_state"],
                 "nc_status_text": auto_features["nc_status_text"],
                 "nc_planned_start": auto_features["nc_planned_start"],
@@ -673,7 +701,15 @@ def evaluate_balancing_and_night_charge(soc, batt_v, batt_a, bms_max_a, ac_grid_
 
     # --- B. Night Tariff Charge with Smart Start ---
     night_charge_demand = False
-    if not NIGHT_CHARGE_ENABLED:
+    with state_lock:
+        nc_enabled = auto_features["nc_enabled"]
+        nc_start_hour = auto_features["nc_start_hour"]
+        nc_end_hour = auto_features["nc_end_hour"]
+        nc_target_soc = auto_features["nc_target_soc"]
+        nc_smart_start = auto_features["nc_smart_start"]
+        nc_margin_min = auto_features["nc_margin_min"]
+
+    if not nc_enabled:
         with state_lock:
             auto_features["nc_state"] = "OFF"
             auto_features["nc_status_text"] = "Вимкнено"
@@ -681,8 +717,8 @@ def evaluate_balancing_and_night_charge(soc, batt_v, batt_a, bms_max_a, ac_grid_
         return force_active, False
 
     now_min = now_dt.hour * 60 + now_dt.minute
-    start_min = NIGHT_CHARGE_START_HOUR * 60
-    end_min = NIGHT_CHARGE_END_HOUR * 60
+    start_min = nc_start_hour * 60
+    end_min = nc_end_hour * 60
 
     if start_min < end_min:
         in_night_window = (start_min <= now_min < end_min)
@@ -691,19 +727,19 @@ def evaluate_balancing_and_night_charge(soc, batt_v, batt_a, bms_max_a, ac_grid_
     else:
         in_night_window = True
 
-    win_str = f"{NIGHT_CHARGE_START_HOUR:02d}:00–{NIGHT_CHARGE_END_HOUR:02d}:00"
+    win_str = f"{nc_start_hour:02d}:00–{nc_end_hour:02d}:00"
 
     if not in_night_window:
         with state_lock:
             auto_features["nc_state"] = "DAY"
-            auto_features["nc_status_text"] = f"☀️ День (ніч {win_str})"
+            auto_features["nc_status_text"] = f"☀️ День (ніч {win_str}, ціль {nc_target_soc}%)"
             auto_features["nc_planned_start"] = "—"
         return force_active, False
 
-    if soc >= NIGHT_CHARGE_TARGET_SOC:
+    if soc >= nc_target_soc:
         with state_lock:
             auto_features["nc_state"] = "DONE"
-            auto_features["nc_status_text"] = f"✅ Ціль {NIGHT_CHARGE_TARGET_SOC}% досягнуто"
+            auto_features["nc_status_text"] = f"✅ Ціль {nc_target_soc}% досягнуто"
             auto_features["nc_planned_start"] = "—"
         return force_active, False
 
@@ -715,22 +751,22 @@ def evaluate_balancing_and_night_charge(soc, batt_v, batt_a, bms_max_a, ac_grid_
     if bms_max_a is not None and bms_max_a >= 5.0 and bms_max_a < eff_a:
         eff_a = bms_max_a
 
-    needed_ah = ((NIGHT_CHARGE_TARGET_SOC - soc) / 100.0) * BATTERY_CAPACITY_AH
-    needed_min = (needed_ah / eff_a) * 60.0 + float(NIGHT_CHARGE_MARGIN_MIN)
+    needed_ah = ((nc_target_soc - soc) / 100.0) * BATTERY_CAPACITY_AH
+    needed_min = (needed_ah / eff_a) * 60.0 + float(nc_margin_min)
 
     plan_start_min = (end_min - (math.ceil(needed_min) % 1440) + 1440) % 1440
     plan_str = f"{plan_start_min // 60:02d}:{plan_start_min % 60:02d}"
 
-    if (not NIGHT_CHARGE_SMART_START) or (float(rem_min) <= needed_min):
+    if (not nc_smart_start) or (float(rem_min) <= needed_min):
         night_charge_demand = True
         with state_lock:
             auto_features["nc_state"] = "CHARGING"
-            auto_features["nc_status_text"] = f"🌙 Нічний заряд → {NIGHT_CHARGE_TARGET_SOC}% (I≈{eff_a:.0f}А)"
+            auto_features["nc_status_text"] = f"🌙 Нічний заряд → {nc_target_soc}% (I≈{eff_a:.0f}А)"
             auto_features["nc_planned_start"] = plan_str
     else:
         with state_lock:
             auto_features["nc_state"] = "WAITING"
-            auto_features["nc_status_text"] = f"⏳ Розумний старт ~{plan_str} (ціль {NIGHT_CHARGE_TARGET_SOC}%)"
+            auto_features["nc_status_text"] = f"⏳ Розумний старт ~{plan_str} (ціль {nc_target_soc}%)"
             auto_features["nc_planned_start"] = plan_str
 
     return force_active, night_charge_demand
@@ -900,7 +936,7 @@ def evaluate_rules(client):
                 if need_charge_force:
                     reason_short = f"Планове балансування 100% (раз на {BALANCING_INTERVAL_DAYS} дн)" if force_src != "manual" else "Примусовий заряд до 100%"
                 elif need_charge_night:
-                    reason_short = f"Нічний тариф (ціль {NIGHT_CHARGE_TARGET_SOC}%)"
+                    reason_short = f"Нічний тариф (ціль {auto_features['nc_target_soc']}%)"
                 else:
                     reason_short = f"Батарея {soc_val}% < {GRID_CHARGE_SOC_THRESHOLD}%"
 
@@ -982,7 +1018,7 @@ def evaluate_rules(client):
                 logger.info(f"⚖️ Inverter OFF blocked (Balancing/100%): {bal_txt} (SOC={soc_val}%{a_info})")
                 log_event("trigger_inverter_off_blocked_bal", v_val, "СВІТЛО Є", "block_off_balancing")
             elif night_charge_demand:
-                logger.info(f"🌙 Inverter OFF blocked (Night Tariff Charge): SOC ({soc_val}%) < target {NIGHT_CHARGE_TARGET_SOC}%")
+                logger.info(f"🌙 Inverter OFF blocked (Night Tariff Charge): SOC ({soc_val}%) < target {auto_features['nc_target_soc']}%")
                 log_event("trigger_inverter_off_blocked_night", v_val, "СВІТЛО Є", "block_off_night_charge")
             elif soc_val >= BATTERY_SOC_THRESHOLD:
                 logger.warning(f"🔌 Power is restored & Battery SOC ({soc_val}%) >= {BATTERY_SOC_THRESHOLD}% -> Sending OFF command.")
@@ -1060,19 +1096,80 @@ def handle_automation_command(client, payload):
     cmd_str = payload.strip().lower()
     if not cmd_str:
         return
+    obj = {}
     try:
         if cmd_str.startswith("{"):
             obj = json.loads(payload)
             cmd_str = str(obj.get("cmd", "")).strip().lower()
     except Exception:
-        pass
+        obj = {}
 
-    if cmd_str in ("charge100", "balance", "force100", "start_balancing"):
-        logger.info(f"📩 Received MQTT automation command: {cmd_str}")
+    parts = cmd_str.split()
+    base_cmd = parts[0] if parts else ""
+
+    if base_cmd in ("charge100", "balance", "force100", "start_balancing"):
+        logger.info(f"📩 Received MQTT automation command: {base_cmd}")
         start_force_full_charge("manual", client=client)
-    elif cmd_str in ("cancel100", "cancel_balancing", "stop_balancing"):
-        logger.info(f"📩 Received MQTT automation command: {cmd_str}")
+    elif base_cmd in ("cancel100", "cancel_balancing", "stop_balancing"):
+        logger.info(f"📩 Received MQTT automation command: {base_cmd}")
         cancel_force_full_charge(client=client)
+    elif base_cmd == "night_on":
+        with state_lock:
+            auto_features["nc_enabled"] = True
+        _save_balancing_state()
+        logger.info("🌙 Night Tariff Charge ENABLED via MQTT command.")
+        log_event("night_charge_enabled", latest_data["grid_voltage"], debounce["stable_status"], action_taken="night_on")
+        publish_automation_state(client)
+        wake_event.set()
+    elif base_cmd == "night_off":
+        with state_lock:
+            auto_features["nc_enabled"] = False
+        _save_balancing_state()
+        logger.info("🌙 Night Tariff Charge DISABLED via MQTT command.")
+        log_event("night_charge_disabled", latest_data["grid_voltage"], debounce["stable_status"], action_taken="night_off")
+        publish_automation_state(client)
+        wake_event.set()
+    elif base_cmd == "night_soc":
+        try:
+            val = int(obj["val"]) if "val" in obj else int(parts[1])
+            if 50 <= val <= 100:
+                with state_lock:
+                    auto_features["nc_target_soc"] = val
+                _save_balancing_state()
+                logger.info(f"🌙 Night Tariff Target SOC updated via MQTT: {val}%")
+                log_event("night_charge_soc", latest_data["grid_voltage"], debounce["stable_status"], action_taken=f"night_soc_{val}")
+                publish_automation_state(client)
+                wake_event.set()
+        except Exception as e:
+            logger.warning(f"Invalid night_soc payload '{payload}': {e}")
+    elif base_cmd == "night_smart":
+        try:
+            raw_v = obj["val"] if "val" in obj else (parts[1] if len(parts) > 1 else "on")
+            en = raw_v if isinstance(raw_v, bool) else str(raw_v).strip().lower() in ("1", "true", "on", "yes", "увімк")
+            with state_lock:
+                auto_features["nc_smart_start"] = en
+            _save_balancing_state()
+            logger.info(f"🌙 Night Tariff Smart Start updated via MQTT: {en}")
+            log_event("night_charge_smart", latest_data["grid_voltage"], debounce["stable_status"], action_taken=f"night_smart_{int(en)}")
+            publish_automation_state(client)
+            wake_event.set()
+        except Exception as e:
+            logger.warning(f"Invalid night_smart payload '{payload}': {e}")
+    elif base_cmd == "night_window":
+        try:
+            sh = int(obj["start"]) if "start" in obj else int(parts[1])
+            eh = int(obj["end"]) if "end" in obj else int(parts[2])
+            if 0 <= sh <= 23 and 0 <= eh <= 23:
+                with state_lock:
+                    auto_features["nc_start_hour"] = sh
+                    auto_features["nc_end_hour"] = eh
+                _save_balancing_state()
+                logger.info(f"🌙 Night Tariff window updated via MQTT: {sh:02d}:00-{eh:02d}:00")
+                log_event("night_charge_window", latest_data["grid_voltage"], debounce["stable_status"], action_taken=f"night_win_{sh}_{eh}")
+                publish_automation_state(client)
+                wake_event.set()
+        except Exception as e:
+            logger.warning(f"Invalid night_window payload '{payload}': {e}")
     else:
         logger.warning(f"Unknown automation command on {TOPIC_AUTO_CMD}: '{payload}'")
 
