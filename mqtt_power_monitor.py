@@ -8,6 +8,7 @@ and triggers Inverter ON/OFF over local MQTT commands.
 import os
 import sys
 import json
+import math
 import time
 import logging
 import threading
@@ -31,6 +32,19 @@ def _load_env():
 
 _load_env()
 
+def _env_bool(name, default=False):
+    val = os.getenv(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+def _env_int(name, default, min_val, max_val):
+    try:
+        v = int(float(os.getenv(name, str(default))))
+        return max(min_val, min(max_val, v))
+    except (ValueError, TypeError):
+        return default
+
 # --- Configuration & Constants ---
 MQTT_BROKER = os.getenv("MQTT_BROKER", "localhost")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
@@ -41,14 +55,37 @@ MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "sandisolar_pass")
 TOPIC_GRID_VOLTAGE = os.getenv("TOPIC_GRID_VOLTAGE", "sandisolar-controller/sensor/grid_voltage/state")
 TOPIC_BATTERY_SOC = os.getenv("TOPIC_BATTERY_SOC", "sandisolar-controller/sensor/battery_soc/state")
 TOPIC_BATTERY_TEMP = os.getenv("TOPIC_BATTERY_TEMP", "sandisolar-controller/sensor/bms_battery_temperature/state")
+TOPIC_BATTERY_CURRENT = os.getenv("TOPIC_BATTERY_CURRENT", "sandisolar-controller/sensor/battery_current/state")
+TOPIC_BATTERY_VOLTAGE = os.getenv("TOPIC_BATTERY_VOLTAGE", "sandisolar-controller/sensor/battery_voltage/state")
+TOPIC_BMS_MAX_CHARGE_A = os.getenv("TOPIC_BMS_MAX_CHARGE_A", "sandisolar-controller/sensor/bms_max_allowed_charge_current/state")
+TOPIC_AC_GRID_CHARGE_A = os.getenv("TOPIC_AC_GRID_CHARGE_A", "sandisolar-controller/number/ac_grid_charge_current/state")
 TOPIC_SWITCH_STATE = os.getenv("TOPIC_SWITCH_STATE", "sandisolar-controller/switch/power_switch/state")
 TOPIC_SWITCH_CMD = os.getenv("TOPIC_SWITCH_CMD", "sandisolar-controller/switch/power_switch/command")
+
+# Automation Control & Status MQTT Topics (IPC with Telegram Bot / Dashboard)
+TOPIC_AUTO_CMD = os.getenv("TOPIC_AUTO_CMD", "sandisolar/automation/command")
+TOPIC_AUTO_STATE = os.getenv("TOPIC_AUTO_STATE", "sandisolar/automation/state")
 
 # Control Thresholds
 GRID_VOLTAGE_THRESHOLD = float(os.getenv("GRID_VOLTAGE_THRESHOLD", "100.0"))  # Volts. >= 100 is GRID ON (СВІТЛО Є), < 100 is GRID OFF (СВІТЛА НЕМАЄ)
 BATTERY_SOC_THRESHOLD = int(os.getenv("BATTERY_SOC_THRESHOLD", "95"))         # Turn OFF target SOC (if < 95, keep ON to charge from grid)
 GRID_CHARGE_SOC_THRESHOLD = int(os.getenv("GRID_CHARGE_SOC_THRESHOLD", "75")) # Start grid charging if inverter is OFF and SOC falls below this
 BATTERY_COLD_THRESHOLD = float(os.getenv("BATTERY_COLD_THRESHOLD", "3.0"))    # °C. Below this, block automatic grid charge to protect LiFePO4 chemistry
+BATTERY_CAPACITY_AH = max(10.0, float(os.getenv("BATTERY_CAPACITY_AH", "100.0")))  # Nominal Ah for Smart Start calculation
+
+# Weekly Battery Balancing (100% full charge + hold on schedule)
+BALANCING_ENABLED = _env_bool("BALANCING_ENABLED", False)
+BALANCING_DAY_OF_WEEK = _env_int("BALANCING_DAY_OF_WEEK", 0, 0, 6)  # 0=Нд, 1=Пн, 2=Вт, 3=Ср, 4=Чт, 5=Пт, 6=Сб
+BALANCING_HOUR = _env_int("BALANCING_HOUR", 2, 0, 23)               # Local hour to start balancing (0..23)
+BALANCING_HOLD_MIN = _env_int("BALANCING_HOLD_MIN", 30, 0, 180)     # Minutes to hold at 100% SOC before SoftOFF
+
+# Night Tariff Charge with Smart Start (Dual-Zone Meter)
+NIGHT_CHARGE_ENABLED = _env_bool("NIGHT_CHARGE_ENABLED", False)
+NIGHT_CHARGE_START_HOUR = _env_int("NIGHT_CHARGE_START_HOUR", 23, 0, 23)  # Night window start hour (0..23)
+NIGHT_CHARGE_END_HOUR = _env_int("NIGHT_CHARGE_END_HOUR", 7, 0, 23)       # Night window end hour (0..23)
+NIGHT_CHARGE_TARGET_SOC = _env_int("NIGHT_CHARGE_TARGET_SOC", 95, 50, 100)
+NIGHT_CHARGE_SMART_START = _env_bool("NIGHT_CHARGE_SMART_START", True)    # Delay start to finish right before END_HOUR
+NIGHT_CHARGE_MARGIN_MIN = _env_int("NIGHT_CHARGE_MARGIN_MIN", 30, 0, 120) # Safety margin before night window ends (min)
 
 # Path Setup
 LOG_DIR = os.getenv("LOG_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs"))
@@ -62,6 +99,7 @@ import paho.mqtt.client as mqtt
 
 # --- Global State ---
 state_lock = threading.Lock()
+wake_event = threading.Event()
 latest_data = {
     "grid_voltage": None,
     "grid_voltage_ts": 0,
@@ -69,6 +107,12 @@ latest_data = {
     "battery_soc_ts": 0,
     "battery_temp": None,
     "battery_temp_ts": 0,
+    "battery_current": None,
+    "battery_current_ts": 0,
+    "battery_voltage": None,
+    "battery_voltage_ts": 0,
+    "bms_max_charge_a": None,
+    "ac_grid_charge_a": None,
     "inverter_running": None,  # True/False (ON/OFF), mapped from power_switch
     "inverter_running_ts": 0,
 }
@@ -83,6 +127,21 @@ debounce = {
     "last_battery_alert_step": None,  # Track battery low alerts (50, 40, 30, 20, 10)
     "cold_battery_alert_sent": False  # Track cold battery alert
 }
+
+# Weekly Balancing & Night Charge State
+auto_features = {
+    "force_full_charge": False,
+    "force_full_source": "",       # "manual" or "weekly"
+    "force_full_start_ts": 0.0,
+    "bal_hold_start_ts": 0.0,
+    "last_bal_yday": -1,
+    "bal_status_text": "Вимкнено",
+    "nc_state": "OFF",             # "OFF", "DAY", "DONE", "WAITING", "CHARGING"
+    "nc_status_text": "Вимкнено",
+    "nc_planned_start": "—",
+}
+
+DAY_NAMES_UK = ["Нд", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"]
 
 # Logger Configuration
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -159,6 +218,240 @@ def control_inverter(client, turn_on):
     if not wait_for_state_change(client, turn_on, timeout=10):
         raise TimeoutError("Inverter state did not transition within 10 seconds")
 
+def publish_automation_state(client):
+    """Publish retained JSON snapshot of automation features (balancing & night charge) to MQTT."""
+    if client is None:
+        return
+    try:
+        with state_lock:
+            payload = {
+                "force_full_charge": auto_features["force_full_charge"],
+                "force_full_source": auto_features["force_full_source"],
+                "bal_enabled": BALANCING_ENABLED,
+                "bal_day_of_week": BALANCING_DAY_OF_WEEK,
+                "bal_day_name": DAY_NAMES_UK[BALANCING_DAY_OF_WEEK],
+                "bal_hour": BALANCING_HOUR,
+                "bal_hold_min": BALANCING_HOLD_MIN,
+                "bal_status_text": auto_features["bal_status_text"],
+                "nc_enabled": NIGHT_CHARGE_ENABLED,
+                "nc_start_hour": NIGHT_CHARGE_START_HOUR,
+                "nc_end_hour": NIGHT_CHARGE_END_HOUR,
+                "nc_target_soc": NIGHT_CHARGE_TARGET_SOC,
+                "nc_smart_start": NIGHT_CHARGE_SMART_START,
+                "nc_margin_min": NIGHT_CHARGE_MARGIN_MIN,
+                "nc_state": auto_features["nc_state"],
+                "nc_status_text": auto_features["nc_status_text"],
+                "nc_planned_start": auto_features["nc_planned_start"],
+                "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        client.publish(TOPIC_AUTO_STATE, json.dumps(payload, ensure_ascii=False), qos=1, retain=True)
+    except Exception as e:
+        logger.error(f"Failed to publish automation state: {e}")
+
+def start_force_full_charge(source="manual", client=None):
+    """Activate force charge to 100% + balancing hold (manual button or weekly schedule)."""
+    now_ts = time.time()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with state_lock:
+        auto_features["force_full_charge"] = True
+        auto_features["force_full_source"] = source
+        auto_features["force_full_start_ts"] = now_ts
+        auto_features["bal_hold_start_ts"] = 0.0
+        soc_now = latest_data["battery_soc"]
+        soc_txt = f"{soc_now}%" if soc_now is not None else "—"
+        if source == "weekly":
+            auto_features["bal_status_text"] = f"⚖️ Щотижневе балансування → 100% (зараз {soc_txt})"
+        else:
+            auto_features["bal_status_text"] = f"⚡ Заряд до 100% (ручний, зараз {soc_txt})"
+
+    ev_type = "weekly_bal_start" if source == "weekly" else "force_100_start"
+    title = "ЩОТИЖНЕВЕ БАЛАНСУВАННЯ АКБ" if source == "weekly" else "ПРИМУСОВИЙ ЗАРЯД ДО 100%"
+    logger.warning(f"⚖️ {title} activated (source={source}, hold={BALANCING_HOLD_MIN} min)")
+    log_event(ev_type, latest_data["grid_voltage"], debounce["stable_status"], action_taken=ev_type)
+    send_telegram(
+        f"🔋 <b>{title}</b>\n\n"
+        f"🎯 Ціль: <b>100% SOC</b> + витримка <b>{BALANCING_HOLD_MIN} хв</b>\n"
+        f"🔌 SoftOFF тимчасово заблоковано до завершення балансування.\n"
+        f"🕒 Час: {now_str}"
+    )
+    publish_automation_state(client)
+    wake_event.set()
+
+def cancel_force_full_charge(client=None):
+    """Cancel active force 100% / weekly balancing mode and return to normal SoftOFF rules."""
+    with state_lock:
+        if not auto_features["force_full_charge"]:
+            return False
+        auto_features["force_full_charge"] = False
+        auto_features["force_full_source"] = ""
+        auto_features["bal_hold_start_ts"] = 0.0
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    logger.info("✖️ Force 100% / balancing cancelled; returning to standard automation.")
+    log_event("force_100_cancel", latest_data["grid_voltage"], debounce["stable_status"], action_taken="force_100_cancel")
+    send_telegram(
+        f"✖️ <b>ЗАРЯД ДО 100% / БАЛАНСУВАННЯ СКАСОВАНО</b>\n\n"
+        f"Повернення до штатних порогів автоматики (SoftOFF ≥ {BATTERY_SOC_THRESHOLD}%).\n"
+        f"🕒 Час: {now_str}"
+    )
+    publish_automation_state(client)
+    wake_event.set()
+    return True
+
+def evaluate_balancing_and_night_charge(soc, batt_v, batt_a, bms_max_a, ac_grid_a, now_str):
+    """
+    Evaluate Weekly Balancing + Force 100% hold completion, and Night Tariff Smart Start.
+    Returns (force_full_active: bool, night_charge_demand: bool).
+    """
+    now_dt = datetime.now()
+    now_ts = time.time()
+    # Convert Python weekday (0=Mon..6=Sun) to Sunday-first (0=Sun..6=Sat) matching ESP32/cron convention
+    dow = (now_dt.weekday() + 1) % 7
+    yday = now_dt.timetuple().tm_yday
+
+    # --- A. Weekly Balancing & Manual Force 100% ---
+    with state_lock:
+        force_active = auto_features["force_full_charge"]
+        force_source = auto_features["force_full_source"]
+        force_start_ts = auto_features["force_full_start_ts"]
+        hold_start_ts = auto_features["bal_hold_start_ts"]
+        last_bal_yday = auto_features["last_bal_yday"]
+
+    if force_active:
+        # 24h safety timeout
+        if (now_ts - force_start_ts) >= 86400:
+            with state_lock:
+                auto_features["force_full_charge"] = False
+                auto_features["force_full_source"] = ""
+                auto_features["bal_hold_start_ts"] = 0.0
+            force_active = False
+            logger.warning("⏱️ Force 100% charge 24h safety timeout reached; returning to normal automation.")
+            log_event("force_100_timeout", latest_data["grid_voltage"], debounce["stable_status"], action_taken="force_100_timeout")
+            send_telegram(
+                f"⏱️ <b>ТАЙМАУТ ЗАРЯДУ ДО 100% (24 ГОД)</b>\n"
+                f"Повернення до штатної автоматики.\n"
+                f"🕒 Час: {now_str}"
+            )
+        elif soc >= 100:
+            if hold_start_ts == 0.0:
+                hold_start_ts = now_ts
+                with state_lock:
+                    auto_features["bal_hold_start_ts"] = hold_start_ts
+                logger.info(f"⚖️ Reached 100% SOC — starting balancing hold ({BALANCING_HOLD_MIN} min).")
+                log_event("bal_hold_start", latest_data["grid_voltage"], debounce["stable_status"], action_taken="bal_hold_start")
+
+            held_min = int((now_ts - hold_start_ts) / 60.0)
+            tail_done = (held_min >= 10 and batt_a is not None and abs(batt_a) < 1.5)
+            if BALANCING_HOLD_MIN == 0 or held_min >= BALANCING_HOLD_MIN or tail_done:
+                src_label = "Щотижневе балансування" if force_source == "weekly" else "Примусовий заряд до 100%"
+                with state_lock:
+                    auto_features["force_full_charge"] = False
+                    auto_features["force_full_source"] = ""
+                    auto_features["bal_hold_start_ts"] = 0.0
+                force_active = False
+                v_str = f"{batt_v:.2f} В" if batt_v is not None else "—"
+                a_str = f"{batt_a:.1f} А" if batt_a is not None else "—"
+                logger.info(f"✅ {src_label} completed (100% SOC, held {held_min} min).")
+                log_event("force_100_done", latest_data["grid_voltage"], debounce["stable_status"], action_taken="force_100_done")
+                send_telegram(
+                    f"✅ <b>{src_label} ЗАВЕРШЕНО!</b>\n\n"
+                    f"🔋 Батарея: <b>100%</b> ({v_str}, {a_str})\n"
+                    f"⏱️ Витримка балансування: <b>{held_min} хв</b>\n"
+                    f"🔌 Повернення до штатного режиму SoftOFF.\n"
+                    f"🕒 Час: {now_str}"
+                )
+            else:
+                with state_lock:
+                    auto_features["bal_status_text"] = f"⚖️ Балансування 100% ({held_min}/{BALANCING_HOLD_MIN} хв)"
+        else:
+            with state_lock:
+                if soc < 98:
+                    auto_features["bal_hold_start_ts"] = 0.0
+                if force_source == "weekly":
+                    auto_features["bal_status_text"] = f"⚖️ Щотижневе балансування → 100% (зараз {soc}%)"
+                else:
+                    auto_features["bal_status_text"] = f"⚡ Заряд до 100% (ручний, зараз {soc}%)"
+
+    # Check weekly schedule trigger (only if not already active)
+    if not force_active:
+        if BALANCING_ENABLED:
+            sched_str = f"{DAY_NAMES_UK[BALANCING_DAY_OF_WEEK]} {BALANCING_HOUR:02d}:00"
+            if dow == BALANCING_DAY_OF_WEEK and now_dt.hour == BALANCING_HOUR and last_bal_yday != yday:
+                with state_lock:
+                    auto_features["last_bal_yday"] = yday
+                start_force_full_charge("weekly")
+                force_active = True
+            else:
+                with state_lock:
+                    auto_features["bal_status_text"] = f"За розкладом: {sched_str} (+{BALANCING_HOLD_MIN} хв)"
+        else:
+            with state_lock:
+                auto_features["bal_status_text"] = "Вимкнено"
+
+    # --- B. Night Tariff Charge with Smart Start ---
+    night_charge_demand = False
+    if not NIGHT_CHARGE_ENABLED:
+        with state_lock:
+            auto_features["nc_state"] = "OFF"
+            auto_features["nc_status_text"] = "Вимкнено"
+            auto_features["nc_planned_start"] = "—"
+        return force_active, False
+
+    now_min = now_dt.hour * 60 + now_dt.minute
+    start_min = NIGHT_CHARGE_START_HOUR * 60
+    end_min = NIGHT_CHARGE_END_HOUR * 60
+
+    if start_min < end_min:
+        in_night_window = (start_min <= now_min < end_min)
+    elif start_min > end_min:
+        in_night_window = (now_min >= start_min or now_min < end_min)
+    else:
+        in_night_window = True
+
+    win_str = f"{NIGHT_CHARGE_START_HOUR:02d}:00–{NIGHT_CHARGE_END_HOUR:02d}:00"
+
+    if not in_night_window:
+        with state_lock:
+            auto_features["nc_state"] = "DAY"
+            auto_features["nc_status_text"] = f"☀️ День (ніч {win_str})"
+            auto_features["nc_planned_start"] = "—"
+        return force_active, False
+
+    if soc >= NIGHT_CHARGE_TARGET_SOC:
+        with state_lock:
+            auto_features["nc_state"] = "DONE"
+            auto_features["nc_status_text"] = f"✅ Ціль {NIGHT_CHARGE_TARGET_SOC}% досягнуто"
+            auto_features["nc_planned_start"] = "—"
+        return force_active, False
+
+    rem_min = (end_min - now_min + 1440) % 1440
+    if rem_min == 0:
+        rem_min = 1440
+
+    eff_a = ac_grid_a if (ac_grid_a is not None and ac_grid_a >= 5.0) else 20.0
+    if bms_max_a is not None and bms_max_a >= 5.0 and bms_max_a < eff_a:
+        eff_a = bms_max_a
+
+    needed_ah = ((NIGHT_CHARGE_TARGET_SOC - soc) / 100.0) * BATTERY_CAPACITY_AH
+    needed_min = (needed_ah / eff_a) * 60.0 + float(NIGHT_CHARGE_MARGIN_MIN)
+
+    plan_start_min = (end_min - (math.ceil(needed_min) % 1440) + 1440) % 1440
+    plan_str = f"{plan_start_min // 60:02d}:{plan_start_min % 60:02d}"
+
+    if (not NIGHT_CHARGE_SMART_START) or (float(rem_min) <= needed_min):
+        night_charge_demand = True
+        with state_lock:
+            auto_features["nc_state"] = "CHARGING"
+            auto_features["nc_status_text"] = f"🌙 Нічний заряд → {NIGHT_CHARGE_TARGET_SOC}% (I≈{eff_a:.0f}А)"
+            auto_features["nc_planned_start"] = plan_str
+    else:
+        with state_lock:
+            auto_features["nc_state"] = "WAITING"
+            auto_features["nc_status_text"] = f"⏳ Розумний старт ~{plan_str} (ціль {NIGHT_CHARGE_TARGET_SOC}%)"
+            auto_features["nc_planned_start"] = plan_str
+
+    return force_active, night_charge_demand
+
 def evaluate_rules(client):
     """Runs inside the 60-second polling loop to evaluate rules."""
     current_time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -169,6 +462,10 @@ def evaluate_rules(client):
         soc_val = latest_data["battery_soc"]
         soc_ts = latest_data["battery_soc_ts"]
         temp_val = latest_data["battery_temp"]
+        batt_a = latest_data["battery_current"]
+        batt_v = latest_data["battery_voltage"]
+        bms_max_a = latest_data["bms_max_charge_a"]
+        ac_grid_a = latest_data["ac_grid_charge_a"]
         running_val = latest_data["inverter_running"]
         running_ts = latest_data["inverter_running_ts"]
         
@@ -182,17 +479,26 @@ def evaluate_rules(client):
         logger.warning(f"⚠️ Freeze State Active: MQTT telemetry is stale or missing! (Grid: {v_val}V, SOC: {soc_val}%, Switch: {running_val})")
         return
 
+    # Evaluate Weekly Balancing / Force 100% and Night Tariff Smart Start
+    force_full_active, night_charge_demand = evaluate_balancing_and_night_charge(
+        soc_val, batt_v, batt_a, bms_max_a, ac_grid_a, current_time_str
+    )
+    publish_automation_state(client)
+
     # Determine current sample state
     is_grid_on = v_val >= GRID_VOLTAGE_THRESHOLD
     current_sample = "closed" if is_grid_on else "open"
     sample_text = "СВІТЛО Є" if is_grid_on else "СВІТЛА НЕМАЄ"
     
-    # 2. Debounce Counter
+    # 2. Debounce Counter (guard against rapid manual wakeups distorting the 2-min debounce)
     if current_sample == debounce["last_sample"]:
-        debounce["consecutive_count"] += 1
+        if (now - debounce.get("last_debounce_ts", 0)) >= 50:
+            debounce["consecutive_count"] += 1
+            debounce["last_debounce_ts"] = now
     else:
         debounce["consecutive_count"] = 1
         debounce["last_sample"] = current_sample
+        debounce["last_debounce_ts"] = now
         
     # Lock stable status on 2 consecutive samples
     if debounce["consecutive_count"] >= 2:
@@ -293,21 +599,34 @@ def evaluate_rules(client):
     elif debounce["stable_status"] == "СВІТЛО Є" and debounce["consecutive_count"] >= 2:
         # POWER RESTORED LOGIC
         if not running_val:
-            # Already OFF -> check if we need to turn ON for Grid Charging
-            if soc_val < GRID_CHARGE_SOC_THRESHOLD:
+            # Already OFF -> check if we need to turn ON for Grid Charging (Low SOC, Force 100%/Balancing, or Night Tariff)
+            need_charge_low_soc = (soc_val < GRID_CHARGE_SOC_THRESHOLD)
+            need_charge_force = force_full_active
+            need_charge_night = (not need_charge_force) and night_charge_demand
+
+            if need_charge_low_soc or need_charge_force or need_charge_night:
+                with state_lock:
+                    force_src = auto_features["force_full_source"]
+                if need_charge_force:
+                    reason_short = "Щотижневе балансування 100%" if force_src == "weekly" else "Примусовий заряд до 100%"
+                elif need_charge_night:
+                    reason_short = f"Нічний тариф (ціль {NIGHT_CHARGE_TARGET_SOC}%)"
+                else:
+                    reason_short = f"Батарея {soc_val}% < {GRID_CHARGE_SOC_THRESHOLD}%"
+
                 # Winter Cold Battery Protection Check (< BATTERY_COLD_THRESHOLD °C)
                 if temp_val is not None and temp_val < BATTERY_COLD_THRESHOLD:
                     logger.warning(
                         f"❄️ Cold Battery Protection Active! Temperature ({temp_val:.1f}°C) < {BATTERY_COLD_THRESHOLD}°C. "
-                        f"Automatic grid charging blocked to prevent LiFePO4 damage."
+                        f"Automatic grid charging blocked [{reason_short}]."
                     )
-                    log_event("trigger_inverter_on_grid_charge_blocked_cold", v_val, "СВІТЛО Є", "block_cold_temp", error_msg=f"Battery Temp {temp_val:.1f}C < {BATTERY_COLD_THRESHOLD}C")
+                    log_event("trigger_inverter_on_grid_charge_blocked_cold", v_val, "СВІТЛО Є", "block_cold_temp", error_msg=f"Battery Temp {temp_val:.1f}C < {BATTERY_COLD_THRESHOLD}C ({reason_short})")
                     if not debounce.get("cold_battery_alert_sent", False):
                         debounce["cold_battery_alert_sent"] = True
                         msg = (
                             f"❄️ <b>ХОЛОДНИЙ ЗАХИСТ АКБ: ЗАРЯДКУ ВІД МЕРЕЖІ ЗАБЛОКОВАНО</b>\n\n"
                             f"🌡️ Температура АКБ: <b>{temp_val:.1f} °C</b> (поріг безпеки: &lt; {BATTERY_COLD_THRESHOLD:.1f} °C)\n"
-                            f"🔋 Рівень заряду: <b>{soc_val}%</b> (&lt; {GRID_CHARGE_SOC_THRESHOLD}%)\n"
+                            f"🔋 Рівень заряду: <b>{soc_val}%</b> | Причина: {reason_short}\n"
                             f"⚡ Мережа: СВІТЛО Є ({v_val:.1f}V)\n"
                             f"🛡️ <i>Захист LiFePO4: заряджання літієвих осередків при температурі нижче +3 °C викликає незворотну деградацію (металізацію літію).</i>\n"
                             f"🕒 Автозарядка відновиться після прогріву батареї до ≥ {BATTERY_COLD_THRESHOLD + 1.0:.1f} °C.\n"
@@ -318,7 +637,7 @@ def evaluate_rules(client):
                     if temp_val is not None and temp_val >= BATTERY_COLD_THRESHOLD + 1.0:
                         debounce["cold_battery_alert_sent"] = False
 
-                    logger.warning(f"🔋 Power is available but Battery SOC ({soc_val}%) < {GRID_CHARGE_SOC_THRESHOLD}% -> Sending ON command for Grid Charge.")
+                    logger.warning(f"🔋 Power is available + {reason_short} -> Sending ON command for Grid Charge.")
                     try:
                         control_inverter(client, turn_on=True)
                         log_event("trigger_inverter_on_grid_charge", v_val, "СВІТЛО Є", "inverter_on_grid_charge")
@@ -327,9 +646,9 @@ def evaluate_rules(client):
                         temp_info = f"\n🌡️ Температура АКБ: {temp_val:.1f} °C" if temp_val is not None else ""
                         msg = (
                             f"🔋 <b>ІНВЕРТОР УВІМКНЕНО (ЗАРЯДКА ВІД МЕРЕЖІ)</b>\n\n"
-                            f"Причина: Інвертор ВИМКНЕНИЙ + «СВІТЛО Є» + Батарея {soc_val}% &lt; {GRID_CHARGE_SOC_THRESHOLD}%\n"
+                            f"Причина: {reason_short}\n"
                             f"Датчик: Power\n"
-                            f"Статус: СВІТЛО Є\n"
+                            f"Статус: СВІТЛО Є ({v_val:.1f}V)\n"
                             f"Інвертор був: off\n"
                             f"Батарея: {soc_val}%{temp_info}\n"
                             f"Час: {current_time_str}"
@@ -342,7 +661,7 @@ def evaluate_rules(client):
                         
                         msg = (
                             f"❌ <b>ПОМИЛКА УВІМКНЕННЯ ІНВЕРТОРА (ЗАРЯДКА)</b>\n\n"
-                            f"Причина: Інвертор OFF + «СВІТЛО Є» + Батарея {soc_val}% &lt; {GRID_CHARGE_SOC_THRESHOLD}%\n"
+                            f"Причина: {reason_short}\n"
                             f"Помилка: {err_msg}\n"
                             f"Час: {current_time_str}"
                         )
@@ -365,8 +684,17 @@ def evaluate_rules(client):
                     )
                     send_telegram(msg)
         else:
-            # Inverter is running (ON) -> check if we can turn it OFF (battery threshold check)
-            if soc_val >= BATTERY_SOC_THRESHOLD:
+            # Inverter is running (ON) -> check if we can turn it OFF (balancing / night charge / SOC check)
+            if force_full_active:
+                with state_lock:
+                    bal_txt = auto_features["bal_status_text"]
+                a_info = f", I={batt_a:.1f}A" if batt_a is not None else ""
+                logger.info(f"⚖️ Inverter OFF blocked (Balancing/100%): {bal_txt} (SOC={soc_val}%{a_info})")
+                log_event("trigger_inverter_off_blocked_bal", v_val, "СВІТЛО Є", "block_off_balancing")
+            elif night_charge_demand:
+                logger.info(f"🌙 Inverter OFF blocked (Night Tariff Charge): SOC ({soc_val}%) < target {NIGHT_CHARGE_TARGET_SOC}%")
+                log_event("trigger_inverter_off_blocked_night", v_val, "СВІТЛО Є", "block_off_night_charge")
+            elif soc_val >= BATTERY_SOC_THRESHOLD:
                 logger.warning(f"🔌 Power is restored & Battery SOC ({soc_val}%) >= {BATTERY_SOC_THRESHOLD}% -> Sending OFF command.")
                 try:
                     control_inverter(client, turn_on=False)
@@ -424,17 +752,49 @@ def on_connect(client, userdata, flags, rc, *args, **kwargs):
             (TOPIC_BATTERY_SOC, 1),
             (TOPIC_SWITCH_STATE, 1),
             (TOPIC_BATTERY_TEMP, 1),
-            ("sandisolar-controller/sensor/+/state", 1)
+            (TOPIC_BATTERY_CURRENT, 1),
+            (TOPIC_BATTERY_VOLTAGE, 1),
+            (TOPIC_BMS_MAX_CHARGE_A, 1),
+            (TOPIC_AC_GRID_CHARGE_A, 1),
+            (TOPIC_AUTO_CMD, 1),
+            ("sandisolar-controller/sensor/+/state", 1),
+            ("sandisolar-controller/number/+/state", 1)
         ])
+        publish_automation_state(client)
     else:
         logger.error(f"Failed to connect to broker, return code: {rc}")
+
+def handle_automation_command(client, payload):
+    """Handle remote automation commands from Telegram Bot or MQTT clients."""
+    cmd_str = payload.strip().lower()
+    if not cmd_str:
+        return
+    try:
+        if cmd_str.startswith("{"):
+            obj = json.loads(payload)
+            cmd_str = str(obj.get("cmd", "")).strip().lower()
+    except Exception:
+        pass
+
+    if cmd_str in ("charge100", "balance", "force100", "start_balancing"):
+        logger.info(f"📩 Received MQTT automation command: {cmd_str}")
+        start_force_full_charge("manual", client=client)
+    elif cmd_str in ("cancel100", "cancel_balancing", "stop_balancing"):
+        logger.info(f"📩 Received MQTT automation command: {cmd_str}")
+        cancel_force_full_charge(client=client)
+    else:
+        logger.warning(f"Unknown automation command on {TOPIC_AUTO_CMD}: '{payload}'")
 
 def on_message(client, userdata, msg):
     topic = msg.topic
     try:
         payload = msg.payload.decode("utf-8")
         now = time.time()
-        
+
+        if topic == TOPIC_AUTO_CMD:
+            handle_automation_command(client, payload)
+            return
+
         with state_lock:
             if topic == TOPIC_GRID_VOLTAGE or topic.endswith("grid_voltage/state"):
                 latest_data["grid_voltage"] = float(payload)
@@ -448,6 +808,16 @@ def on_message(client, userdata, msg):
             elif topic == TOPIC_BATTERY_TEMP or topic.endswith("bms_battery_temperature/state") or topic.endswith("battery_temperature/state"):
                 latest_data["battery_temp"] = float(payload)
                 latest_data["battery_temp_ts"] = now
+            elif topic == TOPIC_BATTERY_CURRENT or topic.endswith("battery_current/state"):
+                latest_data["battery_current"] = float(payload)
+                latest_data["battery_current_ts"] = now
+            elif topic == TOPIC_BATTERY_VOLTAGE or topic.endswith("battery_voltage/state"):
+                latest_data["battery_voltage"] = float(payload)
+                latest_data["battery_voltage_ts"] = now
+            elif topic == TOPIC_BMS_MAX_CHARGE_A or topic.endswith("bms_max_allowed_charge_current/state"):
+                latest_data["bms_max_charge_a"] = float(payload)
+            elif topic == TOPIC_AC_GRID_CHARGE_A or topic.endswith("ac_grid_charge_current/state"):
+                latest_data["ac_grid_charge_a"] = float(payload)
     except Exception as e:
         logger.error(f"Error processing MQTT message on {topic}: {e}")
 
@@ -459,14 +829,17 @@ def polling_loop(client):
             evaluate_rules(client)
         except Exception as e:
             logger.error(f"Error in evaluation loop: {e}")
-        time.sleep(60)
+        wake_event.wait(timeout=60)
+        wake_event.clear()
 
 def main():
     logger.info("Starting MQTT Power Monitor service daemon...")
-    # Use paho-mqtt v1.6.1 API (no CallbackAPIVersion)
     import random
     client_id = f"mqtt_power_monitor_local_{random.randint(1000, 9999)}"
-    client = mqtt.Client(client_id=client_id, protocol=mqtt.MQTTv311)
+    try:
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, client_id=client_id, protocol=mqtt.MQTTv311)
+    except AttributeError:
+        client = mqtt.Client(client_id=client_id, protocol=mqtt.MQTTv311)
     client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
     client.on_connect = on_connect
     client.on_message = on_message

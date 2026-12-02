@@ -138,8 +138,8 @@ A lightweight Node.js server hosts the web dashboard on **port 3010** and runs a
     Subscriptions listen to the `sandisolar-controller/sensor/+/state` MQTT wildcard. The server maps the incoming ESPHome sensor topics back to virtual register slots to feed the real-time telemetry matrix.
 
 ### 3. Automation Daemon & Interactive Telegram Bot
-*   **Automation Daemon (`mqtt_power_monitor.py`):** Monitors grid voltage and battery SOC, handles debounce, triggers inverter ON/OFF during outages, enforces battery charging ladders, provides **Winter Cold Battery Protection** (inhibits grid charging if battery temperature $< 3.0^\circ\text{C}$ to protect LiFePO4 chemistry from lithium plating), and sends immediate push notifications.
-*   **Interactive Telegram Bot (`telegram_bot.py`):** Provides real-time two-way interaction via custom reply keyboard buttons and slash commands with whitelist-based Chat ID authorization. Includes inverter Fault alert banners, cold battery status badges, and 4-zone thermal diagnostics.
+*   **Automation Daemon (`mqtt_power_monitor.py`):** Monitors grid voltage and battery SOC, handles debounce, triggers inverter ON/OFF during outages, enforces battery charging ladders, provides **Winter Cold Battery Protection** (inhibits grid charging if battery temperature $< 3.0^\circ\text{C}$ to protect LiFePO4 chemistry from lithium plating), supports **Weekly Battery Balancing (100% + hold)** & **Manual "Charge to 100%"** override, and **Night Tariff Charge with Smart Start** (for dual-zone electricity meters), sending immediate push notifications.
+*   **Interactive Telegram Bot (`telegram_bot.py`):** Provides real-time two-way interaction via custom reply keyboard buttons and slash commands with whitelist-based Chat ID authorization. Includes inverter Fault alert banners, cold battery status badges, 4-zone thermal diagnostics, live balancing / night charge status, and one-tap **⚖️ Зарядити до 100%** / **✖️ Скасувати 100%** controls.
 
 ---
 
@@ -235,9 +235,10 @@ python3 telegram_bot.py
 
 ## 🙏 Acknowledgements & Credits
 
-Special thanks to [@bootuz-dinamon](https://github.com/bootuz-dinamon) for the foundational reverse engineering and research on the Sandisolar / Aohai inverter Modbus protocol:
-* **Repository:** [Sandisolar-Aohai-AO-6KSL-G3-Home-Assistant-integration](https://github.com/bootuz-dinamon/Sandisolar-Aohai-AO-6KSL-G3-Home-Assistant-integration)
-* The Modbus register mapping, protocol specifications, and integration findings provided in their work served as an essential reference for building this standalone MQTT controller and dashboard.
+* Special thanks to [@bootuz-dinamon](https://github.com/bootuz-dinamon) for the foundational reverse engineering and research on the Sandisolar / Aohai inverter Modbus protocol:
+  * **Repository:** [Sandisolar-Aohai-AO-6KSL-G3-Home-Assistant-integration](https://github.com/bootuz-dinamon/Sandisolar-Aohai-AO-6KSL-G3-Home-Assistant-integration)
+  * The Modbus register mapping, protocol specifications, and integration findings provided in their work served as an essential reference for building this standalone MQTT controller and dashboard.
+* Inspiration for **Weekly Battery Balancing (100% + hold)** and **Night Tariff Charge with Smart Start** was drawn from [@pr0ma](https://github.com/pr0ma)'s [ICAura](https://github.com/pr0ma/icaura) project and unified with our standalone [ESP32-Sandisolar-StandAlone](https://github.com/tigersumy/ESP32-Sandisolar-StandAlone) controller.
 
 ---
 

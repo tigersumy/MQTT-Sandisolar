@@ -48,6 +48,10 @@ EVENT_LOG_FILE = os.path.join(LOG_DIR, "tuya_power_log.json")
 BATTERY_SOC_THRESHOLD = int(os.getenv("BATTERY_SOC_THRESHOLD", "95"))
 GRID_CHARGE_SOC_THRESHOLD = int(os.getenv("GRID_CHARGE_SOC_THRESHOLD", "75"))
 BATTERY_NOMINAL_CAPACITY_AH = float(os.getenv("BATTERY_CAPACITY_AH", "100.0"))
+BALANCING_HOLD_MIN = int(os.getenv("BALANCING_HOLD_MIN", "30"))
+
+TOPIC_AUTO_CMD = os.getenv("TOPIC_AUTO_CMD", "sandisolar/automation/command")
+TOPIC_AUTO_STATE = os.getenv("TOPIC_AUTO_STATE", "sandisolar/automation/state")
 
 def calculate_battery_eta(soc, batt_a, capacity_ah=BATTERY_NOMINAL_CAPACITY_AH):
     """
@@ -129,9 +133,33 @@ console_handler = logging.StreamHandler(sys.stdout)
 console_handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-8s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
 logger.addHandler(console_handler)
 
-# --- Thread-safe Telemetry Store ---
+# --- Thread-safe Telemetry & Automation State Store ---
 telemetry_lock = threading.Lock()
 telemetry_data = {}
+auto_state_data = {}
+mqtt_client_ref = None
+mqtt_client_lock = threading.Lock()
+
+def update_auto_state(state_dict):
+    with telemetry_lock:
+        auto_state_data.clear()
+        auto_state_data.update(state_dict)
+
+def get_auto_state():
+    with telemetry_lock:
+        return dict(auto_state_data)
+
+def publish_auto_command(cmd_name):
+    with mqtt_client_lock:
+        cli = mqtt_client_ref
+    if cli is None:
+        return False
+    try:
+        info = cli.publish(TOPIC_AUTO_CMD, cmd_name, qos=1)
+        return info.rc == 0
+    except Exception as e:
+        logger.error(f"Failed to publish automation command '{cmd_name}': {e}")
+        return False
 
 def update_telemetry(key, value):
     with telemetry_lock:
@@ -182,7 +210,8 @@ MAIN_KEYBOARD = {
         [{"text": "📊 Загальний статус"}],
         [{"text": "🔋 Батарея"}, {"text": "⚡ Мережа"}],
         [{"text": "☀️ Сонце"}, {"text": "🏠 Споживання"}],
-        [{"text": "🌡 Температури"}, {"text": "⚙️ Автоматика"}]
+        [{"text": "🌡 Температури"}, {"text": "⚙️ Автоматика"}],
+        [{"text": "⚖️ Зарядити до 100%"}, {"text": "✖️ Скасувати 100%"}]
     ],
     "resize_keyboard": True,
     "is_persistent": True
@@ -258,6 +287,13 @@ def build_status_card():
     eta_info = calculate_battery_eta(soc, batt_a)
     eta_inline = f" | ⏳ {eta_info['text']}" if eta_info["mode"] != "idle" else ""
 
+    auto_st = get_auto_state()
+    extra_auto_lines = ""
+    if auto_st.get("force_full_charge"):
+        extra_auto_lines += f"\n⚖️ <b>Режим:</b> {auto_st.get('bal_status_text', 'Заряд до 100%')}"
+    elif auto_st.get("nc_state") in ("CHARGING", "WAITING"):
+        extra_auto_lines += f"\n🌙 <b>Нічний заряд:</b> {auto_st.get('nc_status_text', '')}"
+
     msg = (
         f"{fault_banner}"
         f"📊 <b>Загальний статус SandiSolar</b>\n"
@@ -268,6 +304,7 @@ def build_status_card():
         f"🏠 <b>Споживання будинку:</b> {load_w:.0f} Вт\n"
         f"☀️ <b>Сонячні панелі:</b> {pv_w:.0f} Вт (сьогодні: {pv_today:.2f} кВт·год)\n"
         f"🌡 <b>Температури:</b> T1: {t1:.1f}° | T2: {t2:.1f}° | T3: {t3:.1f}° | {t4_badge}"
+        f"{extra_auto_lines}"
     )
     return msg
 
@@ -460,6 +497,9 @@ def build_auto_card():
             pass
 
     cold_state = "❄️ АКТИВНИЙ (заряд заблоковано)" if (t4 < 3.0 and t4 > 0.0) else "🟢 Норма (заряд дозволено)"
+    auto_st = get_auto_state()
+    bal_status = auto_st.get("bal_status_text", "Очікування даних демона...")
+    nc_status = auto_st.get("nc_status_text", "Очікування даних демона...")
 
     msg = (
         f"⚙️ <b>Параметри та статус автоматики захисту</b>\n"
@@ -468,11 +508,16 @@ def build_auto_card():
         f"⚡ <b>Мережевий статус:</b> {'СВІТЛО Є' if has_grid else 'СВІТЛА НЕМАЄ'} ({grid_v:.1f} В)\n"
         f"🔋 <b>Поточний заряд АКБ:</b> {soc}%\n"
         f"🌡️ <b>Температура АКБ:</b> {t4:.1f} °C\n\n"
-        f"📋 <b>Встановлені пороги:</b>\n"
-        f"  • Вимкнення інвертора при поверненні світла: <b>SOC ≥ {BATTERY_SOC_THRESHOLD}%</b>\n"
+        f"📋 <b>Встановлені пороги та режими:</b>\n"
+        f"  • Вимкнення інвертора (SoftOFF) при поверненні світла: <b>SOC ≥ {BATTERY_SOC_THRESHOLD}%</b>\n"
         f"  • Примусовий заряд при наявності світла: <b>SOC &lt; {GRID_CHARGE_SOC_THRESHOLD}%</b>\n"
         f"  • Зимовий захист АКБ від холоду: <b>&lt; 3.0 °C</b> ({cold_state})\n"
-        f"  • Поріг розпізнавання аварії мережі: <b>&lt; 100.0 В</b> (2 цикли дебаунсу)\n\n"
+        f"  • Поріг розпізнавання аварії мережі: <b>&lt; 100.0 В</b> (2 цикли дебаунсу)\n"
+        f"  • ⚖️ <b>Балансування АКБ (100%):</b> {bal_status}\n"
+        f"  • 🌙 <b>Нічний заряд (двозонний):</b> {nc_status}\n\n"
+        f"🕹 <b>Керування балансуванням:</b>\n"
+        f"  • /charge100 (кнопка <b>⚖️ Зарядити до 100%</b>) — повний заряд + витримка\n"
+        f"  • /cancel100 (кнопка <b>✖️ Скасувати 100%</b>) — повернутися до SoftOFF\n\n"
         f"📝 <b>Остання зафіксована подія:</b>\n<code>{last_event_text}</code>"
     )
     return msg
@@ -488,7 +533,9 @@ def build_help_card():
         f"• <b>/solar</b> — Поточна потужність та генерація сонячних панелей\n"
         f"• <b>/load</b> — Споживання будинку та навантаження\n"
         f"• <b>/temps</b> — Температурна карта компонентів (T1–T4)\n"
-        f"• <b>/auto</b> — Стан та пороги автоматичних правил\n"
+        f"• <b>/auto</b> — Стан та пороги автоматичних правил (вкл. балансування і нічний заряд)\n"
+        f"• <b>/charge100</b> (або <b>/balance</b>) — Зарядити АКБ до 100% (балансування комірок)\n"
+        f"• <b>/cancel100</b> — Скасувати примусовий заряд до 100%\n"
         f"• <b>/menu</b> — Показати головні кнопки меню\n\n"
         f"💡 <i>Ви також можете користуватися зручною клавіатурою з кнопками внизу!</i>"
     )
@@ -516,6 +563,27 @@ def handle_incoming_message(chat_id, user_name, text):
         send_telegram_message(chat_id, build_temps_card(), reply_markup=MAIN_KEYBOARD)
     elif cmd in ["/auto", "/rules", "⚙️ автоматика", "автоматика", "правила"]:
         send_telegram_message(chat_id, build_auto_card(), reply_markup=MAIN_KEYBOARD)
+    elif cmd in ["/charge100", "/balance", "⚖️ зарядити до 100%", "зарядити до 100%", "балансування"]:
+        if publish_auto_command("charge100"):
+            auto_st = get_auto_state()
+            hold_min = auto_st.get("bal_hold_min", BALANCING_HOLD_MIN)
+            msg = (
+                f"⚖️ <b>Запит «Зарядити до 100%» надіслано демону автоматики!</b>\n"
+                f"SoftOFF буде тимчасово заблоковано до досягнення <b>100% SOC</b> + витримка <b>{hold_min} хв</b>.\n"
+                f"Для скасування натисніть <b>✖️ Скасувати 100%</b> або надішліть /cancel100."
+            )
+        else:
+            msg = "❌ Не вдалося надіслати команду: немає з'єднання з локальним MQTT-брокером."
+        send_telegram_message(chat_id, msg, reply_markup=MAIN_KEYBOARD)
+    elif cmd in ["/cancel100", "✖️ скасувати 100%", "скасувати 100%"]:
+        if publish_auto_command("cancel100"):
+            msg = (
+                f"✖️ <b>Запит на скасування заряду до 100% надіслано!</b>\n"
+                f"Автоматика повертається до штатного режиму (SoftOFF ≥ {BATTERY_SOC_THRESHOLD}%)."
+            )
+        else:
+            msg = "❌ Не вдалося надіслати команду: немає з'єднання з локальним MQTT-брокером."
+        send_telegram_message(chat_id, msg, reply_markup=MAIN_KEYBOARD)
     else:
         msg = f"❓ Команда <code>{text_clean}</code> не розпізнана.\n\nСкористайтеся кнопками внизу або надішліть /help."
         send_telegram_message(chat_id, msg, reply_markup=MAIN_KEYBOARD)
@@ -569,7 +637,8 @@ def on_mqtt_connect(client, userdata, flags, rc, *args, **kwargs):
         logger.info("Connected to local MQTT broker successfully! Subscribing to telemetry topics...")
         client.subscribe([
             ("sandisolar-controller/#", 1),
-            ("antigravity/#", 1)
+            ("antigravity/#", 1),
+            (TOPIC_AUTO_STATE, 1)
         ])
     else:
         logger.error(f"Failed to connect to MQTT broker, return code: {rc}")
@@ -578,6 +647,13 @@ def on_mqtt_message(client, userdata, msg):
     try:
         topic = msg.topic
         payload = msg.payload.decode("utf-8")
+
+        if topic == TOPIC_AUTO_STATE:
+            try:
+                update_auto_state(json.loads(payload))
+            except Exception:
+                pass
+            return
 
         # Normalize key for easy lookup:
         # e.g., "sandisolar-controller/sensor/grid_voltage/state" -> "sensor/grid_voltage"
@@ -598,6 +674,7 @@ def on_mqtt_message(client, userdata, msg):
         logger.error(f"Error parsing MQTT message on {msg.topic}: {e}")
 
 def mqtt_worker():
+    global mqtt_client_ref
     if not mqtt:
         logger.error("MQTT client module unavailable.")
         return
@@ -611,6 +688,9 @@ def mqtt_worker():
     client.on_connect = on_mqtt_connect
     client.on_message = on_mqtt_message
     client.reconnect_delay_set(min_delay=1, max_delay=60)
+
+    with mqtt_client_lock:
+        mqtt_client_ref = client
 
     while True:
         try:
